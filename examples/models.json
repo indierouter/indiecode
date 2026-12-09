@@ -1,0 +1,5 @@
+{
+  "default": "Qwen/Qwen4-35B-A3B",
+  "subagent": "Qwen/Qwen4-35B-A3B",
+  "cheap": "Qwen/Qwen4-35B-A3B"
+}

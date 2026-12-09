@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "indiecode"
+version = "7.1"
+description = "Independent, zero-dependency, stdlib-only Python coding-agent harness for any OpenAI-compatible endpoint."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://indiecode.ai"
+
+[project.scripts]
+ic = "indiecode:main"
+indiecode = "indiecode:main"
+indiecode-server = "indiecode.server:cli_main"
+
+[tool.setuptools.packages.find]
+include = ["indiecode*"]

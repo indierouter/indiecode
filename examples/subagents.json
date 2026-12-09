@@ -1,0 +1,20 @@
+{
+  "researcher": {
+    "description": "read-only exploration and summarization",
+    "model": "cheap",
+    "tools": ["read", "search", "ls", "skill"],
+    "max_rounds": 20
+  },
+  "coder": {
+    "description": "implementation workhorse",
+    "model": "default",
+    "tools": ["read", "write", "edit", "bash", "search", "ls"],
+    "max_rounds": 40
+  },
+  "reviewer": {
+    "description": "tests and reviews diffs; never edits",
+    "model": "default",
+    "tools": ["read", "search", "bash"],
+    "max_rounds": 15
+  }
+}

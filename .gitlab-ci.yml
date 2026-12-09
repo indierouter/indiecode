@@ -1,0 +1,8 @@
+fix-tests:
+  image: python:3.12
+  script:
+    - python3 harness.py --yolo --json "Fix the failing tests"
+  variables:
+    INDIECODE_BASE_URL: https://api.openai.com/v1
+    INDIECODE_API_KEY: $OPENAI_API_KEY
+    INDIECODE_MODEL: gpt-4o

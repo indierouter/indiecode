@@ -1,0 +1,24 @@
+version: "3.8"
+
+services:
+  indiecode:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - INDIECODE_HOME=/home/indiecode/.indiecode
+      - INDIECODE_BASE_URL=${INDIECODE_BASE_URL:-http://localhost:8013/v1}
+      - INDIECODE_MODEL=${INDIECODE_MODEL:-Qwen/Qwen4-35B-A3B}
+      - INDIECODE_API_KEY=${INDIECODE_API_KEY:-ollama}
+    volumes:
+      - indiecode-state:/home/indiecode/.indiecode
+      - ./work:/work
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/v1/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  indiecode-state:

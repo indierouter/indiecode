@@ -1,0 +1,100 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: indiecode
+  labels:
+    app: indiecode
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: indiecode
+  template:
+    metadata:
+      labels:
+        app: indiecode
+    spec:
+      containers:
+      - name: indiecode
+        image: indiecode:latest
+        ports:
+        - containerPort: 8080
+        env:
+        - name: INDIECODE_HOME
+          value: /home/indiecode/.indiecode
+        - name: INDIECODE_BASE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: indiecode-config
+              key: base-url
+        - name: INDIECODE_MODEL
+          valueFrom:
+            configMapKeyRef:
+              name: indiecode-config
+              key: model
+        - name: INDIECODE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: indiecode-secrets
+              key: api-key
+        volumeMounts:
+        - name: state
+          mountPath: /home/indiecode/.indiecode
+        - name: work
+          mountPath: /work
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "2"
+            memory: "4Gi"
+        livenessProbe:
+          httpGet:
+            path: /v1/health
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 30
+        readinessProbe:
+          httpGet:
+            path: /v1/health
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 10
+      volumes:
+      - name: state
+        persistentVolumeClaim:
+          claimName: indiecode-state
+      - name: work
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: indiecode
+spec:
+  selector:
+    app: indiecode
+  ports:
+  - port: 8080
+    targetPort: 8080
+  type: ClusterIP
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: indiecode-state
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: indiecode-config
+data:
+  base-url: "http://localhost:8013/v1"
+  model: "Qwen/Qwen4-35B-A3B"

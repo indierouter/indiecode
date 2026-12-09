@@ -1,0 +1,24 @@
+name: indiecode
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  fix-tests:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Run indiecode (stdlib-only, no install needed)
+      env:
+        INDIECODE_BASE_URL: https://api.openai.com/v1
+        INDIECODE_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        INDIECODE_MODEL: gpt-4o
+      run: |
+        python3 harness.py --yolo --json "Fix the failing tests"

@@ -1,0 +1,31 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: indiecode-fix-tests
+spec:
+  template:
+    spec:
+      containers:
+      - name: indiecode
+        image: indiecode:latest
+        command: ["python3", "/opt/indiecode/sdk.py"]
+        args:
+        - "Fix the failing tests"
+        - "--server"
+        - "http://indiecode:8080"
+        - "--cwd"
+        - "/work/repo"
+        env:
+        - name: INDIECODE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: indiecode-secrets
+              key: api-key
+        volumeMounts:
+        - name: work
+          mountPath: /work
+      volumes:
+      - name: work
+        emptyDir: {}
+      restartPolicy: Never
+  backoffLimit: 3
