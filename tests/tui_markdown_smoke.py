@@ -12,6 +12,7 @@ HARNESS = os.environ.get("HARNESS_PY", str(Path(__file__).resolve().parent.paren
 env = dict(os.environ, HARNESS_MODEL="qwen4-35b-a3b-iq8r", TERM="xterm-256color")
 pid, fd = pty.fork()
 if pid == 0:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # simulate a foreground shell
     os.chdir("/tmp")
     os.execvpe("python3", ["python3", HARNESS], env)
 
@@ -58,7 +59,9 @@ marks["no_raw_fence"] = b"```" not in screen
 marks["table_rendered"] = b"Verdict" in screen and b"\xe2\x94\x82" in screen
 marks["no_raw_table"] = b"|---" not in screen and b"| Tool" not in screen
 
-os.write(fd, b"\x03\x03")
+os.write(fd, b"\x03")
+time.sleep(0.2)  # PTY ISIG coalesces simultaneous Ctrl-C signals
+os.write(fd, b"\x03")
 pump(2)
 marks["teardown"] = b"\x1b[?1049l" in buf
 try:

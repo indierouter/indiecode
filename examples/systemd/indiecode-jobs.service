@@ -1,0 +1,12 @@
+[Unit]
+Description=IndieCode local job queue
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ic jobs work
+UMask=0077
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

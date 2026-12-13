@@ -6,6 +6,8 @@ metadata:
     app: indiecode
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: indiecode
@@ -14,12 +16,32 @@ spec:
       labels:
         app: indiecode
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
       - name: indiecode
-        image: indiecode:latest
+        image: indiecode:9.0
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
         ports:
         - containerPort: 8080
         env:
+        - name: INDIECODE_SERVER_API_KEY_FILE
+          value: /run/secrets/server-keys
+        - name: INDIECODE_WORKSPACE_ROOT
+          value: /work
+        - name: INDIECODE_SERVER_SANDBOX
+          value: process
         - name: INDIECODE_HOME
           value: /home/indiecode/.indiecode
         - name: INDIECODE_BASE_URL
@@ -38,6 +60,11 @@ spec:
               name: indiecode-secrets
               key: api-key
         volumeMounts:
+        - name: server-keys
+          mountPath: /run/secrets
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
         - name: state
           mountPath: /home/indiecode/.indiecode
         - name: work
@@ -51,22 +78,32 @@ spec:
             memory: "4Gi"
         livenessProbe:
           httpGet:
-            path: /v1/health
+            path: /livez
             port: 8080
           initialDelaySeconds: 10
           periodSeconds: 30
         readinessProbe:
           httpGet:
-            path: /v1/health
+            path: /readyz
             port: 8080
           initialDelaySeconds: 5
           periodSeconds: 10
       volumes:
+      - name: server-keys
+        secret:
+          secretName: indiecode-secrets
+          defaultMode: 0440
+          items:
+          - key: server-keys
+            path: server-keys
+      - name: tmp
+        emptyDir: {}
       - name: state
         persistentVolumeClaim:
           claimName: indiecode-state
       - name: work
-        emptyDir: {}
+        persistentVolumeClaim:
+          claimName: indiecode-work
 ---
 apiVersion: v1
 kind: Service
@@ -96,5 +133,15 @@ kind: ConfigMap
 metadata:
   name: indiecode-config
 data:
-  base-url: "http://localhost:8013/v1"
+  base-url: "http://model:8013/v1"
   model: "Qwen/Qwen4-35B-A3B"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: indiecode-work
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi

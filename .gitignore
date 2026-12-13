@@ -4,6 +4,10 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 *.pre-sync
-docs/
 HANDOFF.md
 
+build/
+dist/
+*.egg-info/
+.indiecode-server-keys
+work/

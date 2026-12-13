@@ -13,15 +13,15 @@ import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unicodedata
-from datetime import datetime, timezone
 from pathlib import Path
-from .common import file_lock
+from .common import ensure_private_directory, file_lock
 from ..execution_context import _tool_context
 from ..state import BUILTIN_PROVIDERS, STATE, _emit
 
@@ -60,8 +60,13 @@ def truncate_tail(content: str, max_lines: int = MAX_LINES, max_bytes: int = MAX
         return content, False, ""
     out, nbytes = [], 0
     for line in reversed(lines[-max_lines:]):
-        lb = len(line.encode("utf-8", "replace")) + (1 if out else 0)
+        encoded = line.encode("utf-8", "replace")
+        lb = len(encoded) + (1 if out else 0)
         if nbytes + lb > max_bytes:
+            if not out and max_bytes > 0:
+                snippet = encoded[-max_bytes:].decode("utf-8", "ignore")
+                out.append(snippet)
+                nbytes = len(snippet.encode("utf-8"))
             break
         out.append(line)
         nbytes += lb
@@ -71,47 +76,72 @@ def truncate_tail(content: str, max_lines: int = MAX_LINES, max_bytes: int = MAX
     return "\n".join(out), True, note
 
 def spool_output(content: str, tag: str) -> str:
-    """Write full output to disk; return the path."""
-    STATE.SPOOL_DIR.mkdir(parents=True, exist_ok=True)
-    path = STATE.SPOOL_DIR / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')}_{tag}.txt"
+    """Write output to a private spool, returning its path on success."""
+    path = None
     try:
-        path.write_text(content)
-        return str(path)
+        ensure_private_directory(STATE.SPOOL_DIR)
+        tag = re.sub(r"[^a-zA-Z0-9_-]", "-", tag)[:64]
+        fd, path = tempfile.mkstemp(prefix=f"{tag}-", suffix=".txt", dir=STATE.SPOOL_DIR)
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as out:
+            out.write(content)
+        return path
     except OSError:
+        if path is not None:
+            Path(path).unlink(missing_ok=True)
         return ""
 
 def _resolve(path: str) -> Path:
     p = Path(path)
     return p if p.is_absolute() else (STATE.CWD / p)
 
-def _file_hash_key(p: Path) -> str:
-    try:
-        return str(p.resolve())
-    except OSError:
-        return str(p)
-
-def _record_file_hash(p: Path, text: str):
+def _record_file_hash(p: Path, target: Path, digest: str):
     runtime = _tool_context().get("runtime")
     if runtime is None:
         return
-    hashes = runtime.local_state.setdefault("file_hashes", {})
-    hashes[_file_hash_key(p)] = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    runtime.local_state.setdefault("file_paths", {})[str(p.absolute())] = str(target)
+    runtime.local_state.setdefault("file_hashes", {})[str(target)] = digest
 
-def _check_stale_file(p: Path, current_text: str) -> str | None:
+def _check_stale_file(p: Path, target: Path, digest: str | None):
     runtime = _tool_context().get("runtime")
     if runtime is None:
         return None
-    expected = runtime.local_state.get("file_hashes", {}).get(_file_hash_key(p))
-    if not expected:
-        return None
-    actual = hashlib.sha256(current_text.encode("utf-8", "replace")).hexdigest()
-    if actual != expected:
-        return (f"ERROR: stale file: {p} changed on disk since your last read/edit; "
-                "re-read it before editing to avoid clobbering external changes")
-    return None
+    previous_target = runtime.local_state.get("file_paths", {}).get(str(p.absolute()))
+    expected = runtime.local_state.get("file_hashes", {}).get(str(target))
+    if (previous_target is not None and previous_target != str(target)
+            or expected is not None and expected != digest):
+        raise _stale_file(p)
+
+def _stale_file(p: Path) -> OSError:
+    return OSError(f"stale file: {p} changed on disk; re-read it before writing or editing")
+
+def _file_version(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+def _validate_file(p: Path, target: Path, info: os.stat_result | None):
+    try:
+        current = _file_version(target.lstat())
+    except FileNotFoundError:
+        current = None
+    if p.resolve() != target or current != (_file_version(info) if info else None):
+        raise _stale_file(p)
+
+def _open_regular(path: Path):
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        return os.fdopen(fd, "rb"), info
+    except BaseException:
+        os.close(fd)
+        raise
 
 _OUTLINE_RE = re.compile(
     r"^\s*(?:export\s+)?(?:async\s+)?(?:def|class|function|interface|type|struct|enum|trait|impl|fn)\s+[A-Za-z_][\w]*")
+_LINE_ENDING = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+_MAX_AST_BYTES = 1024 * 1024
 
 def _extract_outline(p: Path, text: str) -> str:
     """Compact symbol outline (classes/functions with line numbers) for fast large-file navigation."""
@@ -131,57 +161,113 @@ def _extract_outline(p: Path, text: str) -> str:
                         if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             send = getattr(sub, "end_lineno", sub.lineno)
                             out.append(f"{sub.lineno:>6}-{send:<6}|   def {sub.name}(...)")
-            if out:
-                return "\n".join(out) + f"\n[outline: {p} — {len(lines)} lines total]"
-        except SyntaxError:
+        except (SyntaxError, RecursionError):
             pass
-    for idx, ln in enumerate(lines, 1):
-        if _OUTLINE_RE.match(ln):
-            out.append(f"{idx:>6}| {ln[:140]}")
+    if not out:
+        out = [f"{idx:>6}| {ln[:140]}" for idx, ln in enumerate(lines, 1)
+               if _OUTLINE_RE.match(ln)]
     if not out:
         return f"[outline: {p} — no top-level symbols detected in {len(lines)} lines]"
     body, truncated, note = truncate_lines("\n".join(out))
     return body + f"\n[outline: {p} — {len(lines)} lines total]" + (f" {note}" if truncated else "")
 
+def _bounded_text_lines(stream, digest):
+    """Split decoded lines while hashing the original bytes, retaining only line prefixes."""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    prefix, pending_cr = "", ""
+    clipped = False
+    while True:
+        data = stream.read(64 * 1024)
+        digest.update(data)
+        text = pending_cr + decoder.decode(data, final=not data)
+        pending_cr = ""
+        if data and text.endswith("\r"):
+            text, pending_cr = text[:-1], "\r"
+        start = 0
+        for ending in _LINE_ENDING.finditer(text):
+            line = prefix + text[start:ending.start()]
+            yield line[:MAX_BYTES], clipped or len(line) > MAX_BYTES
+            prefix, clipped = "", False
+            start = ending.end()
+        if not clipped:
+            prefix += text[start:]
+            clipped = len(prefix) > MAX_BYTES
+            prefix = prefix[:MAX_BYTES]
+        if not data:
+            if prefix or clipped:
+                yield prefix, clipped
+            return
+
 def tool_read(path: str, offset: int = 1, limit: int = MAX_LINES, outline: bool = False) -> str:
     p = _resolve(path)
-    if not p.exists():
-        return f"ERROR: no such file: {p}"
-    if not p.is_file():
-        return f"ERROR: not a file: {p}"
-    if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
-        return f"[image file: {p} ({p.stat().st_size} bytes) — attach with @{path} in a user prompt to view]"
-    try:
-        with open(p, "rb") as bf:
-            head_bytes = bf.read(8192)
-        if b"\x00" in head_bytes:
-            return f"ERROR: binary file: {p} ({p.stat().st_size} bytes) — cannot display as text"
-        raw_text = _read_preserving_newlines(p)
-        _record_file_hash(p, raw_text)
-        text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-    except Exception as e:
-        return f"ERROR: {e}"
-    if outline:
-        return _extract_outline(p, text)
-    lines = text.splitlines()
-    total = len(lines)
     start = max(1, offset)
-    chunk = lines[start - 1: start - 1 + limit]
-    body, truncated, note = truncate_lines("\n".join(chunk))
-    numbered = [f"{i:>6}| {l}" for i, l in enumerate(body.split("\n"), start)]
-    out = "\n".join(numbered)
-    footer = f"[file: {p} — {total} lines total, showing {start}..{start + len(chunk) - 1}]"
+    limit = max(0, min(limit, MAX_LINES))
+    digest = hashlib.sha256()
+    try:
+        target = p.resolve()
+        stream, info = _open_regular(target)
+        with stream:
+            if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
+                return f"[image file: {p} ({info.st_size} bytes) — attach with @{path} in a user prompt to view]"
+            if b"\x00" in stream.peek(8192)[:8192]:
+                return f"ERROR: binary file: {p} ({info.st_size} bytes) — cannot display as text"
+            if outline and info.st_size <= _MAX_AST_BYTES:
+                data = stream.read(_MAX_AST_BYTES + 1)
+                _validate_file(p, target, info)
+                _record_file_hash(p, target, hashlib.sha256(data).hexdigest())
+                return _extract_outline(p, data.decode("utf-8", "replace"))
+            total, size = 0, 0
+            rows = []
+            truncated = False
+            for total, (line, clipped) in enumerate(_bounded_text_lines(stream, digest), 1):
+                if outline:
+                    if not _OUTLINE_RE.match(line):
+                        continue
+                    line = line[:140]
+                    clipped = False
+                elif not start <= total < start + limit:
+                    continue
+                if truncated:
+                    continue
+                label = f"{total:>6}| "
+                data = line.encode("utf-8")
+                room = MAX_BYTES - size - len(label) - 1
+                if clipped or len(rows) == MAX_LINES or len(data) > room:
+                    truncated = True
+                    if not rows:
+                        rows.append(label + data[:room - 3].decode("utf-8", "ignore") + "...")
+                    continue
+                rows.append(label + line)
+                size += len(label) + len(data) + 1
+            _validate_file(p, target, info)
+    except FileNotFoundError:
+        return f"ERROR: no such file: {p}"
+    except (OSError, RuntimeError, ValueError) as e:
+        return f"ERROR: {e}"
+    _record_file_hash(p, target, digest.hexdigest())
+    if outline:
+        if not rows:
+            return f"[outline: {p} — no top-level symbols detected in {total} lines]"
+        footer = f"[outline: {p} — {total} lines total]"
+    else:
+        shown = f"{start}..{start + len(rows) - 1}" if rows else "none"
+        footer = f"[file: {p} — {total} lines total, showing {shown}]"
     if truncated:
-        footer += " " + note
-    return out + "\n" + footer
+        footer += " [truncated: output limit reached]"
+    return "\n".join([*rows, footer])
 
 DIFF_CONTEXT = 2      # context lines around each edit in diff previews
 DIFF_MAX_LINES = 50   # cap: previews are for verification, not fidelity
+DIFF_MAX_INPUT = 256 * 1024
 
 def _diff_preview(before: str, after: str, path_label: str) -> str:
     """Compact unified diff of a file change (stdlib difflib — no git needed,
     works on the in-memory strings the tool already holds). Capped so huge
     edits don't burn context; the model can `read` if it needs full fidelity."""
+    if before == after:
+        return ""
+    if len(before) + len(after) > DIFF_MAX_INPUT:
+        return "[diff omitted: file exceeds preview size limit]"
     diff = list(difflib.unified_diff(
         before.splitlines(keepends=True), after.splitlines(keepends=True),
         fromfile=path_label, tofile=path_label, n=DIFF_CONTEXT))
@@ -192,7 +278,8 @@ def _diff_preview(before: str, after: str, path_label: str) -> str:
     if nlines > DIFF_MAX_LINES:
         body = "".join(diff[:DIFF_MAX_LINES])
         body += f"… ({nlines - DIFF_MAX_LINES} more diff lines; `read` {path_label} for full content)\n"
-    return body.rstrip("\n")
+    body, truncated, note = truncate_lines(body, max_bytes=MAX_BYTES)
+    return body.rstrip("\n") + (f"\n{note}" if truncated else "")
 
 def confirmation_preview(name: str, args: dict) -> str:
     """Preview a proposed write/edit BEFORE approval, without mutating files.
@@ -202,8 +289,17 @@ def confirmation_preview(name: str, args: dict) -> str:
         return ""
     p = _resolve(str(args.get("path", "")))
     try:
-        before = _read_preserving_newlines(p) if p.is_file() else ""
-    except OSError:
+        target = p.resolve()
+        if target.is_file():
+            stream, _ = _open_regular(target)
+            with stream:
+                raw = stream.read(DIFF_MAX_INPUT + 1)
+            if len(raw) > DIFF_MAX_INPUT:
+                return "[diff omitted: file exceeds preview size limit]"
+            before = raw.decode("utf-8", "replace")
+        else:
+            before = ""
+    except (OSError, RuntimeError, ValueError):
         return ""
     if name == "write":
         after = str(args.get("content", ""))
@@ -229,25 +325,81 @@ def _syntax_check(p: Path, text: str) -> str:
     """Fast in-process syntax check for Python files (zero subprocesses)."""
     if p.suffix.lower() != ".py":
         return ""
+    if len(text) > _MAX_AST_BYTES:
+        return "\n[syntax check skipped: file exceeds size limit]"
     try:
         compile(text, str(p), "exec")
         return ""
     except SyntaxError as e:
         loc = f"line {e.lineno}" + (f", col {e.offset}" if e.offset else "")
         return f"\n[syntax warning ({p.name} {loc}): {e.msg}]"
+    except RecursionError:
+        return f"\n[syntax warning ({p.name}): Python parser recursion limit exceeded]"
+
+def _edit_snapshot(p: Path, target: Path, *, preview_only: bool = False):
+    try:
+        stream, info = _open_regular(target)
+    except FileNotFoundError:
+        _validate_file(p, target, None)
+        _check_stale_file(p, target, None)
+        return None, None, None
+    with stream:
+        data = stream.read(DIFF_MAX_INPUT + 1) if preview_only else stream.read()
+        digest = hashlib.sha256(data)
+        for chunk in iter(lambda: stream.read(64 * 1024), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    _validate_file(p, target, info)
+    _check_stale_file(p, target, actual)
+    return info, data, actual
+
+def _copy_edit_metadata(target: Path, staged: Path, staged_fd: int, info: os.stat_result):
+    new_info = os.fstat(staged_fd)
+    if hasattr(os, "fchown") and (info.st_uid, info.st_gid) != (new_info.st_uid, new_info.st_gid):
+        os.fchown(staged_fd, info.st_uid, info.st_gid)
+    os.chmod(staged, stat.S_IMODE(info.st_mode))
+    if hasattr(os, "listxattr"):
+        for name in os.listxattr(target, follow_symlinks=False):
+            value = os.getxattr(target, name, follow_symlinks=False)
+            os.setxattr(staged, name, value, follow_symlinks=False)
+
+def _replace_file(p: Path, target: Path, info: os.stat_result | None, data: bytes):
+    """Stage in a private directory on the same filesystem and recheck before replacing."""
+    if info is not None and not os.access(target, os.W_OK):
+        raise PermissionError(f"file is not writable: {p}")
+    with tempfile.TemporaryDirectory(prefix=".indiecode-write-", dir=target.parent) as staging:
+        staged = Path(staging) / "file"
+        with staged.open("xb") as out:
+            out.write(data)
+            out.flush()
+            if info is not None:
+                _copy_edit_metadata(target, staged, out.fileno(), info)
+            os.fsync(out.fileno())
+        _validate_file(p, target, info)
+        os.replace(staged, target)
 
 def tool_write(path: str, content: str) -> str:
+    if not isinstance(content, str):
+        return "ERROR: content must be a string"
     p = _resolve(path)
-    with file_lock(p):
-        p.parent.mkdir(parents=True, exist_ok=True)
-        before = _read_preserving_newlines(p) if p.exists() else None
-        with open(p, "w", newline="", errors="replace") as f:
-            f.write(content)
-        _record_file_hash(p, content)
+    try:
+        target = p.resolve()
+        data = content.encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        with file_lock(target):
+            info, before, previous_digest = _edit_snapshot(p, target, preview_only=True)
+            if digest != previous_digest:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _replace_file(p, target, info, data)
+            _record_file_hash(p, target, digest)
+    except (OSError, RuntimeError, ValueError) as e:
+        return f"ERROR: {e}"
     warn = _syntax_check(p, content)
     if before is None:
         return f"wrote {len(content)} chars to {p} (new file){warn}"
-    preview = _diff_preview(before, content, str(p))
+    if previous_digest == digest:
+        return f"overwrote {p} ({len(content)} chars) (content unchanged){warn}"
+    preview = _diff_preview(before.decode("utf-8", "replace"), content, str(p))
     note = f"\n{preview}" if preview else " (content unchanged)"
     return f"overwrote {p} ({len(content)} chars){note}{warn}"
 
@@ -358,6 +510,8 @@ def _fuzzy_replace(text: str, old: str, new: str):
 
 def _closest_match_hint(text: str, needle: str) -> str:
     """Find the closest matching window in `text` to save a read round-trip on failed edits."""
+    if len(text) + len(needle) > DIFF_MAX_INPUT:
+        return ""
     file_lines = text.splitlines()
     needle_lines = [l for l in needle.splitlines() if l.strip()]
     if not file_lines or not needle_lines or len(file_lines) > 4000:
@@ -388,8 +542,6 @@ def tool_edit(path: str, edits=None, old_text=None, new_text=None) -> str:
     Accepts edits=[{oldText,newText},...] or legacy old_text/new_text.
     Edits are applied sequentially against the evolving content."""
     p = _resolve(path)
-    if not p.exists():
-        return f"ERROR: no such file: {p}"
     # tolerate models sending edits as a JSON string or a single object
     if isinstance(edits, str):
         try:
@@ -403,40 +555,25 @@ def tool_edit(path: str, edits=None, old_text=None, new_text=None) -> str:
             edits = [{"oldText": old_text, "newText": new_text}]
         else:
             return "ERROR: provide edits=[{oldText,newText},...] or old_text/new_text"
-    n_fuzzy = 0
-    with file_lock(p):
-        # re-read under the lock so parallel writers can't interleave
-        text = _read_preserving_newlines(p)
-        stale_err = _check_stale_file(p, text)
-        if stale_err:
-            return stale_err
-        before = text
-        for i, e in enumerate(edits):
-            if not isinstance(e, dict):
-                return f"ERROR: edits[{i}] is not an object"
-            old = e.get("oldText", e.get("old_text"))
-            new = e.get("newText", e.get("new_text"))
-            if not isinstance(old, str) or not isinstance(new, str):
-                return f"ERROR: edits[{i}] missing oldText/newText"
-            n = text.count(old)
-            if n == 1:
-                text = text.replace(old, new, 1)
-                continue
-            if n == 0:
-                candidate, reason = _fuzzy_replace(text, old, new)
-                if candidate is None:
-                    if reason == "ambiguous":
-                        return (f"ERROR: edits[{i}].oldText matches multiple locations "
-                                f"(fuzzy); make it more specific")
-                    hint = _closest_match_hint(text, old)
-                    return f"ERROR: edits[{i}].oldText not found in file (exact or fuzzy){hint}"
-                text = candidate
-                n_fuzzy += 1
-                continue
-            return f"ERROR: edits[{i}].oldText matches {n} locations; make it more specific"
-        with open(p, "w", newline="", errors="replace") as f:
-            f.write(text)
-        _record_file_hash(p, text)
+    if not isinstance(edits, list):
+        return "ERROR: edits must be a list of objects"
+    try:
+        target = p.resolve()
+        with file_lock(target):
+            info, raw, digest = _edit_snapshot(p, target)
+            if raw is None:
+                return f"ERROR: no such file: {p}"
+            if b"\x00" in raw:
+                return f"ERROR: cannot edit binary file: {p}"
+            before = raw.decode("utf-8")
+            text, n_fuzzy = _apply_text_edits(before, edits)
+            if text != before:
+                data = text.encode("utf-8")
+                _replace_file(p, target, info, data)
+                digest = hashlib.sha256(data).hexdigest()
+            _record_file_hash(p, target, digest)
+    except (OSError, RuntimeError, ValueError) as e:
+        return f"ERROR: {e}"
     suffix = f" ({n_fuzzy} via fuzzy match)" if n_fuzzy else ""
     preview = _diff_preview(before, text, str(p))
     note = f"\n{preview}" if preview else ""
@@ -444,14 +581,36 @@ def tool_edit(path: str, edits=None, old_text=None, new_text=None) -> str:
     return (f"edited {p} ({len(edits)} replacement{'s' if len(edits) > 1 else ''})"
             f"{suffix}{note}{warn}")
 
-def _read_preserving_newlines(p: Path) -> str:
-    """Read a file WITHOUT universal-newline translation (keeps CRLF intact)."""
-    with open(p, "r", newline="", errors="replace") as f:
-        return f.read()
+def _apply_text_edits(text: str, edits: list) -> tuple[str, int]:
+    n_fuzzy = 0
+    for i, edit in enumerate(edits):
+        if not isinstance(edit, dict):
+            raise ValueError(f"edits[{i}] is not an object")
+        old = edit.get("oldText", edit.get("old_text"))
+        new = edit.get("newText", edit.get("new_text"))
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise ValueError(f"edits[{i}] missing oldText/newText")
+        if not old:
+            raise ValueError(f"edits[{i}].oldText must be non-empty")
+        n = text.count(old)
+        if n == 1:
+            text = text.replace(old, new, 1)
+            continue
+        if n > 1:
+            raise ValueError(f"edits[{i}].oldText matches {n} locations; make it more specific")
+        candidate, reason = _fuzzy_replace(text, old, new)
+        if candidate is None:
+            if reason == "ambiguous":
+                raise ValueError(f"edits[{i}].oldText matches multiple locations (fuzzy); make it more specific")
+            hint = _closest_match_hint(text, old)
+            raise ValueError(f"edits[{i}].oldText not found in file (exact or fuzzy){hint}")
+        text = candidate
+        n_fuzzy += 1
+    return text, n_fuzzy
 
 def _kill_process_tree(proc: subprocess.Popen):
     """Terminate a shell and its children; escalate to SIGKILL if needed."""
-    if proc.poll() is not None:
+    if os.name != "posix" and proc.poll() is not None:
         return
     try:
         if os.name == "posix":
@@ -459,21 +618,27 @@ def _kill_process_tree(proc: subprocess.Popen):
         else:
             proc.terminate()
         proc.wait(timeout=0.5)
-    except (ProcessLookupError, subprocess.TimeoutExpired):
-        try:
-            if os.name == "posix":
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
-        except ProcessLookupError:
-            pass
+    except ProcessLookupError:
+        return
+    except subprocess.TimeoutExpired:
+        pass
     except OSError:
         proc.kill()
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        elif proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=0.5)
+    except (ProcessLookupError, subprocess.TimeoutExpired):
+        pass
 
 def _sanitized_bash_env() -> dict:
     """Build subprocess env for tool_bash. Strips configured provider API key
     env vars by default so untrusted scripts cannot exfiltrate them."""
     env = dict(os.environ)
+    env.pop("INDIECODE_SERVER_API_KEY", None)
+    env.pop("INDIECODE_WORKER_PROMPT", None)
     if STATE.BASH_INHERIT_API_KEYS:
         return env
     strip_vars = {"INDIECODE_API_KEY", "HARNESS_API_KEY"}
@@ -481,11 +646,17 @@ def _sanitized_bash_env() -> dict:
         if cfg.get("api_key_env"):
             strip_vars.add(cfg["api_key_env"])
     for cfg in STATE.PROVIDERS.values():
-            if cfg.get("api_key_env"):
-                strip_vars.add(cfg["api_key_env"])
+        if cfg.get("api_key_env"):
+            strip_vars.add(cfg["api_key_env"])
     for k in strip_vars:
         env.pop(k, None)
     return env
+
+def _start_shell(command: str, **kwargs):
+    executable = (shutil.which("bash") or shutil.which("sh")) if os.name == "posix" else None
+    return subprocess.Popen(command, shell=True, executable=executable,
+                            cwd=STATE.CWD, env=_sanitized_bash_env(), stdin=subprocess.DEVNULL,
+                            stderr=subprocess.STDOUT, start_new_session=(os.name == "posix"), **kwargs)
 
 _BG_JOBS: dict = {}
 _BG_JOBS_LOCK = threading.Lock()
@@ -496,35 +667,49 @@ def _cleanup_bg_jobs():
         jobs = list(_BG_JOBS.values())
     for job in jobs:
         proc = job.get("proc")
-        if proc is not None and proc.poll() is None:
+        if proc is not None and (proc.poll() is None or job["reader"].is_alive()):
             _kill_process_tree(proc)
-        fp = job.get("fp")
-        if fp is not None:
-            try:
-                fp.close()
-            except OSError:
-                pass
+        job["reader"].join(timeout=0.1)
 
 def _start_bg_job(command: str) -> str:
     global _BG_JOB_SEQ
-    STATE.SPOOL_DIR.mkdir(parents=True, exist_ok=True)
     with _BG_JOBS_LOCK:
         _BG_JOB_SEQ += 1
         jid = f"bg-{_BG_JOB_SEQ}"
-    spool_path = STATE.SPOOL_DIR / f"{jid}-{os.getpid()}.log"
-    fp = open(spool_path, "wb")
+    spool_path = None
+    fp = None
     try:
-        proc = subprocess.Popen(
-            command, shell=True, cwd=STATE.CWD, env=_sanitized_bash_env(),
-            stdout=fp, stderr=subprocess.STDOUT, start_new_session=True)
-    except Exception as e:
-        fp.close()
-        spool_path.unlink(missing_ok=True)
+        ensure_private_directory(STATE.SPOOL_DIR)
+        fd, name = tempfile.mkstemp(prefix=f"{jid}-", suffix=".log", dir=STATE.SPOOL_DIR)
+        spool_path = Path(name)
+        fp = os.fdopen(fd, "wb", buffering=0)
+        proc = _start_shell(command, stdout=subprocess.PIPE, bufsize=0)
+    except (OSError, ValueError) as e:
+        if fp is not None:
+            fp.close()
+        if spool_path is not None:
+            spool_path.unlink(missing_ok=True)
         return f"ERROR: failed to start background job: {e}"
+    job = {"id": jid, "command": command, "pid": proc.pid, "proc": proc,
+           "spool_path": spool_path, "started": time.monotonic(), "log_truncated": False}
+
+    def capture():
+        remaining = SPOOL_MAX_BYTES
+        with fp, proc.stdout:
+            try:
+                for data in iter(lambda: proc.stdout.read(64 * 1024), b""):
+                    if len(data) > remaining:
+                        job["log_truncated"] = True
+                    if remaining > 0:
+                        fp.write(data[:remaining])
+                        remaining = max(0, remaining - len(data))
+            except OSError as e:
+                job["log_error"] = str(e)
+
+    job["reader"] = threading.Thread(target=capture, daemon=True)
+    job["reader"].start()
     with _BG_JOBS_LOCK:
-        _BG_JOBS[jid] = {"id": jid, "command": command, "pid": proc.pid,
-                         "proc": proc, "fp": fp, "spool_path": spool_path,
-                         "started": time.monotonic()}
+        _BG_JOBS[jid] = job
         if len(_BG_JOBS) > 50:
             done_ids = [k for k, v in _BG_JOBS.items() if v["proc"].poll() is not None]
             for old_id in done_ids[:max(0, len(_BG_JOBS) - 50)]:
@@ -553,22 +738,31 @@ def tool_jobs(action: str = "list", job_id: str = "", tail_lines: int = 80) -> s
     if action == "read":
         rc = job["proc"].poll()
         st = "running" if rc is None else f"exit {rc}"
+        if rc is not None:
+            job["reader"].join(timeout=0.1)
         try:
-            text = job["spool_path"].read_text(errors="replace")
+            with job["spool_path"].open("rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(max(0, size - MAX_BYTES))
+                text = f.read(MAX_BYTES).decode("utf-8", "replace")
         except OSError as e:
             return f"ERROR: cannot read job log: {e}"
         tail_n = max(1, min(int(tail_lines or 80), 500))
         lines = text.splitlines()[-tail_n:]
-        body, truncated, note = truncate_tail("\n".join(lines))
-        return f"[{job['id']} {st}]\n{body or '(no output yet)'}" + (f"\n{note}" if truncated else "")
+        body = "\n".join(lines).encode("utf-8")[-MAX_BYTES:].decode("utf-8", "ignore")
+        notes = []
+        if size > MAX_BYTES:
+            notes.append(f"[showing at most {MAX_BYTES} bytes from the log tail]")
+        if job["log_truncated"]:
+            notes.append(f"[log capped at {SPOOL_MAX_BYTES} bytes]")
+        if job.get("log_error"):
+            notes.append(f"[log capture failed: {job['log_error']}]")
+        return "\n".join([f"[{job['id']} {st}]", body or "(no output yet)", *notes])
     if action == "kill":
         proc = job["proc"]
-        if proc.poll() is None:
+        if proc.poll() is None or job["reader"].is_alive():
             _kill_process_tree(proc)
-        try:
-            job["fp"].close()
-        except OSError:
-            pass
+        job["reader"].join(timeout=0.1)
         return f"[{job['id']} stopped (exit {proc.poll()})]"
     return f"ERROR: unknown action '{action}' (use list, read, or kill)"
 
@@ -584,11 +778,16 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
     abort_evt = ctx.get("abort_evt")
     events = ctx.get("event_queue")
     call_id = ctx.get("tool_call_id")
-    STATE.SPOOL_DIR.mkdir(parents=True, exist_ok=True)
-    fd, spool_name = tempfile.mkstemp(prefix="bash-", suffix=".log", dir=STATE.SPOOL_DIR)
+    try:
+        ensure_private_directory(STATE.SPOOL_DIR)
+        fd, spool_name = tempfile.mkstemp(prefix="bash-", suffix=".log", dir=STATE.SPOOL_DIR)
+    except OSError as e:
+        return f"ERROR: cannot create a command log: {e}"
     spool_path = Path(spool_name)
     proc = None
+    reader_thread = None
     chunks = queue.Queue(maxsize=256)  # ~1MiB backpressure at 4KiB reads
+    stop_reader = threading.Event()
     spool_complete = True
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     tail = bytearray()
@@ -598,14 +797,25 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
     started = time.monotonic()
 
     def reader(pipe):
-        try:
-            while True:
-                data = pipe.read(4096)
-                if not data:
-                    break
-                chunks.put(data)
-        finally:
-            chunks.put(None)
+        def send(data):
+            while not stop_reader.is_set():
+                try:
+                    chunks.put(data, timeout=0.05)
+                    return
+                except queue.Full:
+                    continue
+
+        with pipe:
+            try:
+                while not stop_reader.is_set():
+                    data = pipe.read(4096)
+                    if not data:
+                        break
+                    send(data)
+            except (OSError, ValueError):
+                pass
+            finally:
+                send(None)
 
     def emit_output(data):
         text = decoder.decode(data)
@@ -625,10 +835,7 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
 
     try:
         with os.fdopen(fd, "wb") as spool:
-            proc = subprocess.Popen(
-                command, shell=True, cwd=STATE.CWD, env=_sanitized_bash_env(),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                bufsize=0, start_new_session=True)
+            proc = _start_shell(command, stdout=subprocess.PIPE, bufsize=0)
             reader_thread = threading.Thread(target=reader, args=(proc.stdout,),
                                              daemon=True)
             reader_thread.start()
@@ -636,9 +843,11 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
                 if abort_evt is not None and abort_evt.is_set():
                     aborted = True
                     _kill_process_tree(proc)
+                    break
                 if timeout and time.monotonic() - started > timeout:
                     timed_out = True
                     _kill_process_tree(proc)
+                    break
                 try:
                     data = chunks.get(timeout=0.05)
                 except queue.Empty:
@@ -646,9 +855,10 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
                 if data is None:
                     break
                 if data is not ...:
-                    if total_bytes + len(data) <= SPOOL_MAX_BYTES:
-                        spool.write(data)
-                    else:
+                    remaining = max(0, SPOOL_MAX_BYTES - total_bytes)
+                    if remaining:
+                        spool.write(data[:remaining])
+                    if remaining < len(data):
                         spool_complete = False
                     total_bytes += len(data)
                     tail.extend(data)
@@ -666,9 +876,10 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
                     _kill_process_tree(proc)
                 else:
                     time.sleep(0.05)
+            if timed_out or aborted:
+                stop_reader.set()
             reader_thread.join(timeout=1)
             spool.flush()
-        emit_output(b"")  # no-op; final decoder flush below
         final_text = decoder.decode(b"", final=True)
         if final_text:
             if events is not None:
@@ -679,10 +890,11 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
             _emit({"type": "bash_output", "tool_call_id": call_id, "chunk": final_text})
         out = tail.decode("utf-8", "replace")
         if aborted:
+            spool_path.unlink(missing_ok=True)
             raise KeyboardInterrupt
         if timed_out:
-            return (f"ERROR: command timed out after {timeout}s\n"
-                    f"partial output:\n{out[-2000:]}")
+            return (f"ERROR: command timed out after {timeout}s\npartial output:\n{out[-2000:]}"
+                    f"\ncommand log: {spool_path}")
         header = f"[exit {proc.returncode}]"
         body, truncated, note = truncate_tail(out)
         if total_bytes > len(tail) or truncated:
@@ -696,17 +908,99 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
             except OSError:
                 pass
         return f"{header}\n{body}" + (f"\n{note}" if truncated else "")
-    except FileNotFoundError as e:
+    except (OSError, ValueError) as e:
         try:
             spool_path.unlink()
         except OSError:
             pass
         return f"ERROR: {e}"
     finally:
-        if proc is not None and proc.poll() is None:
-            _kill_process_tree(proc)
+        stop_reader.set()
+        if proc is not None:
+            if proc.poll() is None or reader_thread is not None and reader_thread.is_alive():
+                _kill_process_tree(proc)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if reader_thread is not None and reader_thread.is_alive():
+                reader_thread.join(timeout=0.1)
 
 GREP_MAX_LINE_LENGTH = 500  # truncate overly long match lines (pi-style)
+
+def _capture_search(cmd: list[str], max_results: int, files_only: bool, as_json: bool):
+    """Read output incrementally with limits on records, record size, and total output."""
+    proc = subprocess.Popen(cmd, cwd=STATE.CWD, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=(os.name == "posix"))
+    rows = []
+    stderr = bytearray()
+    capped = False
+
+    def capture_rows():
+        nonlocal capped
+        size = 2 if as_json else 0
+        # A path and line number can precede the matching text.
+        record_limit = 8 * 1024
+        with proc.stdout as stream:
+            while raw := stream.readline(record_limit):
+                complete = raw.endswith(b"\n")
+                if as_json and not files_only:
+                    # The filename separator marks the end of paths containing newlines.
+                    while b"\0" not in raw and complete and len(raw) < record_limit:
+                        rest = stream.readline(record_limit - len(raw))
+                        if not rest:
+                            break
+                        raw += rest
+                        complete = rest.endswith(b"\n")
+                if len(raw) == record_limit and not complete:
+                    while rest := stream.readline(record_limit):
+                        if rest.endswith(b"\n"):
+                            break
+                text = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if as_json and not files_only:
+                    filename, separator, rest = text.partition("\0")
+                    line, colon, match = rest.partition(":")
+                    if not separator or not colon or not line.isdecimal():
+                        continue
+                    text = match
+                if not files_only and (len(text) > GREP_MAX_LINE_LENGTH or not complete
+                                       and len(raw) == record_limit):
+                    text = text[:GREP_MAX_LINE_LENGTH] + "..."
+                item = {"file": filename, "line": int(line), "text": text} if as_json and not files_only else text
+                row = json.dumps(item, ensure_ascii=False) if as_json else item
+                extra = len(row.encode("utf-8")) + (2 if as_json else 1)
+                if len(rows) >= max_results or size + extra > MAX_BYTES:
+                    capped = True
+                    return
+                rows.append(row)
+                size += extra
+
+    def capture_errors():
+        with proc.stderr as stream:
+            for chunk in iter(lambda: stream.read(4096), b""):
+                stderr.extend(chunk[:max(0, MAX_BYTES - len(stderr))])
+
+    readers = [threading.Thread(target=target, daemon=True) for target in (capture_rows, capture_errors)]
+    abort_evt = _tool_context().get("abort_evt")
+    deadline = time.monotonic() + BASH_TIMEOUT
+    try:
+        for reader in readers:
+            reader.start()
+        while proc.poll() is None or any(reader.is_alive() for reader in readers):
+            if abort_evt is not None and abort_evt.is_set():
+                raise KeyboardInterrupt
+            if time.monotonic() >= deadline:
+                raise TimeoutError("search timed out")
+            for reader in readers:
+                reader.join(timeout=0.05)
+            if not any(reader.is_alive() for reader in readers) and proc.poll() is None:
+                time.sleep(0.05)
+    finally:
+        if proc.poll() is None or any(reader.is_alive() for reader in readers):
+            _kill_process_tree(proc)
+        for stream, reader in zip((proc.stdout, proc.stderr), readers):
+            if reader.ident is None:
+                stream.close()
+    return proc.returncode, rows, stderr.decode("utf-8", "replace").strip(), capped
 
 def tool_search(pattern: str, path: str = ".", ignore_case: bool = False,
                 context: int = 0, before: int = 0, after: int = 0,
@@ -715,107 +1009,48 @@ def tool_search(pattern: str, path: str = ".", ignore_case: bool = False,
     target = _resolve(path)
     if not target.exists():
         return f"ERROR: no such path: {target}"
-    has_rg = bool(shutil.which("rg"))
-    use_rg_json = has_rg and format == "json" and not files_only
-    if has_rg:
-        # ripgrep: respects .gitignore, much faster
-        cmd = ["rg", "--no-heading", "--color=never"]
-        if use_rg_json:
-            cmd.append("--json")
-        elif files_only:
+    as_json = format == "json"
+    max_results = max(0, min(max_results, MAX_LINES))
+    if max_results == 0:
+        return "[]" if as_json else "no matches"
+    if shutil.which("rg"):
+        cmd = ["rg", "--no-heading", "--color=never", "--no-config"]
+        if files_only:
             cmd.append("--files-with-matches")
         else:
             cmd.append("--line-number")
-        if ignore_case:
-            cmd.append("-i")
-        if context and not files_only and not use_rg_json:
-            cmd += ["-C", str(context)]
-        if before and not files_only and not use_rg_json:
-            cmd += ["-B", str(before)]
-        if after and not files_only and not use_rg_json:
-            cmd += ["-A", str(after)]
+            if as_json:
+                cmd += ["--with-filename", "--null"]
         if glob:
             cmd += ["--glob", glob]
-        cmd += ["-m", str(max_results), "-e", pattern, str(target)]
     else:
         cmd = ["grep", "-rl" if files_only else "-rn",
                "--exclude-dir=.git", "--exclude-dir=node_modules",
                "--exclude-dir=__pycache__", "-E"]
+        if as_json and not files_only:
+            cmd += ["-H", "-Z"]
         if glob:
             cmd.append(f"--include={glob}")
-        if ignore_case:
-            cmd.append("-i")
-        if context and not files_only:
-            cmd += ["-C", str(context)]
-        if before and not files_only:
-            cmd += ["-B", str(before)]
-        if after and not files_only:
-            cmd += ["-A", str(after)]
-        cmd += ["-m", str(max_results), pattern, str(target)]
-    proc = subprocess.Popen(cmd, cwd=STATE.CWD, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True,
-                            start_new_session=(os.name == "posix"))
-    abort_evt = _tool_context().get("abort_evt")
-    deadline = time.monotonic() + BASH_TIMEOUT
-    timed_out = False
-    while True:
-        try:
-            stdout, stderr = proc.communicate(timeout=0.1)
-            break
-        except subprocess.TimeoutExpired:
-            if abort_evt is not None and abort_evt.is_set():
-                _kill_process_tree(proc)
-                proc.communicate()
-                raise KeyboardInterrupt
-            if time.monotonic() >= deadline:
-                timed_out = True
-                _kill_process_tree(proc)
-                stdout, stderr = proc.communicate()
-                break
-    if timed_out:
-        return "ERROR: search timed out"
-    r = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-    if r.returncode == 1:
-        return "[]" if format == "json" else "no matches"
-    if r.returncode > 1 and not r.stdout:
-        return f"ERROR: {r.stderr.strip()}"
-    if use_rg_json:
-        items = []
-        for raw_ln in r.stdout.splitlines():
-            try:
-                ev = json.loads(raw_ln)
-            except json.JSONDecodeError:
-                continue
-            if ev.get("type") == "match":
-                d = ev.get("data") or {}
-                fpath = (d.get("path") or {}).get("text", "")
-                lno = d.get("line_number")
-                ltxt = ((d.get("lines") or {}).get("text") or "").rstrip("\r\n")
-                if len(ltxt) > GREP_MAX_LINE_LENGTH:
-                    ltxt = ltxt[:GREP_MAX_LINE_LENGTH] + "..."
-                if fpath and lno is not None:
-                    items.append({"file": fpath, "line": int(lno), "text": ltxt})
-                    if len(items) >= max_results:
-                        break
-        return json.dumps(items)
-    raw_lines = r.stdout.splitlines()
-    capped = len(raw_lines) > max_results
-    lines = [l if len(l) <= GREP_MAX_LINE_LENGTH else l[:GREP_MAX_LINE_LENGTH] + "..."
-             for l in raw_lines[:max_results]]
-    if format == "json":
-        if files_only:
-            return json.dumps(lines)
-        items = []
-        for l in lines:
-            for m in re.finditer(r":(\d+):", l):
-                cand_file = l[:m.start()]
-                if _resolve(cand_file).exists() or ":" not in cand_file:
-                    items.append({"file": cand_file, "line": int(m.group(1)), "text": l[m.end():]})
-                    break
-        return json.dumps(items)
-    body, truncated, note = truncate_lines("\n".join(lines))
-    extra = f"\n[capped at {max_results} results ({len(raw_lines)} total)]" if capped and not truncated else ""
-    return body + (f"\n{note}" if truncated else "") + extra
+    if ignore_case:
+        cmd.append("-i")
+    if not files_only and not as_json:
+        for option, count in (("-C", context), ("-B", before), ("-A", after)):
+            if count:
+                cmd += [option, str(min(count, MAX_LINES))]
+    cmd += ["-m", str(max_results), "-e", pattern, "--", str(target)]
+    try:
+        returncode, rows, error, capped = _capture_search(cmd, max_results, files_only, as_json)
+    except (OSError, ValueError) as e:
+        return f"ERROR: {e}"
+    if returncode == 1:
+        return "[]" if as_json else "no matches"
+    if returncode != 0 and not rows:
+        return f"ERROR: {error or f'search exited with status {returncode}'}"
+    if as_json:
+        return "[" + ", ".join(rows) + "]"
+    if capped:
+        rows.append(f"[search output capped after {len(rows)} results]")
+    return "\n".join(rows)
 
 def tool_ls(path: str = ".") -> str:
     target = _resolve(path)
@@ -837,4 +1072,4 @@ def tool_ls(path: str = ".") -> str:
     return f"{target}:\n" + ("\n".join(entries) or "(empty)")
 
 
-__all__ = [n for n in globals() if not n.startswith("__") and n not in {"ast", "codecs", "difflib", "hashlib", "json", "os", "queue", "re", "shutil", "signal", "subprocess", "sys", "tempfile", "threading", "time", "unicodedata", "datetime", "timezone", "Path", "STATE", "BUILTIN_PROVIDERS", "_emit"}]
+__all__ = [n for n in globals() if not n.startswith("__") and n not in {"ast", "codecs", "difflib", "hashlib", "json", "os", "queue", "re", "shutil", "signal", "stat", "subprocess", "sys", "tempfile", "threading", "time", "unicodedata", "Path", "STATE", "BUILTIN_PROVIDERS", "_emit"}]

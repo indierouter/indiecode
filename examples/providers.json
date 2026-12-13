@@ -10,6 +10,15 @@
     "openrouter": {
       "base_url": "https://openrouter.ai/api/v1",
       "api_key_env": "OPENROUTER_API_KEY"
+    },
+    "anthropic": {
+      "api": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "model": "claude-sonnet-5",
+      "max_tokens": 4096,
+      "prompt_caching": true,
+      "prompt_cache_ttl": "5m"
     }
   }
 }

@@ -4,6 +4,7 @@
 import http.server
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -14,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -21,16 +23,23 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import indiecode as h
 from fake_openai import FakeOpenAI
-from indiecode.server import APIHandler, REGISTRY, serve
+from indiecode.server import Run, RunRegistry, _HTTPServer, serve
 from indiecode.sdk import Client
 
 
-def _start_api_server():
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), APIHandler)
+def _start_api_server(*, keys=(), workspace_root=None, registry=None):
+    server = _HTTPServer("127.0.0.1", 0, set(keys), Path(workspace_root or h.CWD).resolve(),
+                         registry or RunRegistry(), set())
     port = server.server_address[1]
-    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     t.start()
     return server, port
+
+
+def _stop_api_server(server):
+    server.registry.drain(0)
+    server.shutdown()
+    server.server_close()
 
 
 def test_server_health_and_models():
@@ -51,8 +60,7 @@ def test_server_health_and_models():
                 models = client.models()
                 assert any(m["provider"] == "env" for m in models), models
             finally:
-                server.shutdown()
-                server.server_close()
+                _stop_api_server(server)
     finally:
         h.STATE.HARNESS_HOME, h.STATE.CWD = old_home, old_cwd
         h.PROVIDERS.clear(); h.PROVIDERS.update(old_provs)
@@ -81,7 +89,7 @@ def test_run_lifecycle_usage_and_sse_fanout():
                 # Two concurrent SSE subscribers must both see run_finished cleanly
                 sub_events = [[], []]
                 def _consume(idx):
-                    for ev in client._stream_events(run.id):
+                    for ev in run.stream_events():
                         sub_events[idx].append(ev)
                         if ev.get("type") == "run_finished":
                             break
@@ -101,8 +109,7 @@ def test_run_lifecycle_usage_and_sse_fanout():
                     assert "run_finished" in types, types
                     assert types.count("done") <= 1, types
             finally:
-                server.shutdown()
-                server.server_close()
+                _stop_api_server(server)
     finally:
         h.STATE.HARNESS_HOME, h.STATE.CWD, h.STATE.SESSION_DIR = old_home, old_cwd, old_sess
         h.STATE.BASE_URL, h.STATE.API_KEY, h.STATE.MODEL = old_base, old_key, old_model
@@ -149,8 +156,7 @@ def test_run_cwd_none_and_invalid_routes():
                 except urllib.error.HTTPError as e:
                     assert e.code == 405
             finally:
-                server.shutdown()
-                server.server_close()
+                _stop_api_server(server)
     finally:
         h.STATE.HARNESS_HOME, h.STATE.CWD, h.STATE.SESSION_DIR = old_home, old_cwd, old_sess
         h.STATE.BASE_URL, h.STATE.API_KEY, h.STATE.MODEL = old_base, old_key, old_model
@@ -180,8 +186,7 @@ def test_concurrent_runs_isolate_secrets():
                 assert "TEST_SECRET_A" not in os.environ
                 assert "TEST_SECRET_B" not in os.environ
             finally:
-                server.shutdown()
-                server.server_close()
+                _stop_api_server(server)
     finally:
         h.STATE.HARNESS_HOME, h.STATE.CWD, h.STATE.SESSION_DIR = old_home, old_cwd, old_sess
         h.STATE.BASE_URL, h.STATE.API_KEY, h.STATE.MODEL = old_base, old_key, old_model
@@ -217,8 +222,7 @@ def test_run_abort_and_steer():
                 res = run.wait(timeout=15, poll_interval=0.1)
                 assert res.status == "aborted", res
             finally:
-                server.shutdown()
-                server.server_close()
+                _stop_api_server(server)
     finally:
         h.STATE.HARNESS_HOME, h.STATE.CWD, h.STATE.SESSION_DIR = old_home, old_cwd, old_sess
         h.STATE.BASE_URL, h.STATE.API_KEY, h.STATE.MODEL = old_base, old_key, old_model
@@ -247,8 +251,7 @@ def test_session_resume():
                 assert "Four" in result2.text
                 assert result2.session_id == result1.session_id
             finally:
-                server.shutdown()
-                server.server_close()
+                _stop_api_server(server)
     finally:
         h.STATE.HARNESS_HOME, h.STATE.CWD, h.STATE.SESSION_DIR = old_home, old_cwd, old_sess
         h.STATE.BASE_URL, h.STATE.API_KEY, h.STATE.MODEL = old_base, old_key, old_model
@@ -262,9 +265,14 @@ def test_auth_required_and_fail_closed():
     except SystemExit as e:
         assert "not found" in str(e)
 
-    APIHandler.API_KEYS = {"secret-key-123"}
-    APIHandler.AUTH_ENABLED = True
-    server, port = _start_api_server()
+    with mock.patch.dict(os.environ, {"INDIECODE_SERVER_API_KEY_FILE": ""}):
+        try:
+            serve(host="0.0.0.0", port=0)
+            assert False, "expected SystemExit on unauthenticated non-loopback bind"
+        except SystemExit as e:
+            assert "requires" in str(e)
+
+    server, port = _start_api_server(keys={"secret-key-123"})
     try:
         client = Client(f"http://127.0.0.1:{port}")
         try:
@@ -276,10 +284,7 @@ def test_auth_required_and_fail_closed():
         client = Client(f"http://127.0.0.1:{port}", api_key="secret-key-123")
         assert client.health()["status"] == "ok"
     finally:
-        APIHandler.AUTH_ENABLED = False
-        APIHandler.API_KEYS = set()
-        server.shutdown()
-        server.server_close()
+        _stop_api_server(server)
 
 
 def test_wrapper_cli_and_clean_sigterm():
@@ -298,7 +303,7 @@ def test_wrapper_cli_and_clean_sigterm():
         free_port = s.getsockname()[1]
 
     proc = subprocess.Popen(
-        [sys.executable, str(ROOT / "server.py"), "--host", "127.0.0.1", "--port", str(free_port)],
+        [sys.executable, str(ROOT / "server.py"), "--sandbox", "process", "--host", "127.0.0.1", "--port", str(free_port)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
@@ -324,7 +329,6 @@ def test_wrapper_cli_and_clean_sigterm():
 
 def test_sse_ring_buffer_bound_and_last_event_id():
     """Run.events is capped at 500 entries and SSE honors Last-Event-ID without replaying old events."""
-    from indiecode.server import Run
     r = Run("run_ring_test", "p", ".")
     for i in range(600):
         r.emit({"type": "tick", "n": i})
@@ -332,8 +336,9 @@ def test_sse_ring_buffer_bound_and_last_event_id():
     assert r.events[0][0] == 101 and r.events[-1][0] == 600
     r.status = "done"
 
-    REGISTRY._runs[r.id] = r
-    server, port = _start_api_server()
+    registry = RunRegistry()
+    registry._runs[r.id] = r
+    server, port = _start_api_server(registry=registry)
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/runs/{r.id}/events",
@@ -345,10 +350,210 @@ def test_sse_ring_buffer_bound_and_last_event_id():
         assert "id: 599\n" in raw and "id: 600\n" in raw
         assert "id: 598\n" not in raw and "id: 597\n" not in raw
         assert '"run_finished"' in raw
+
+        client = Client(f"http://127.0.0.1:{port}")
+        events = list(client._stream_events(r.id, last_event_id=98))
+        assert events[0] == {"type": "event_gap", "after_event_id": 98, "next_event_id": 101}
+        assert events[1] == {"type": "tick", "n": 100}
+        assert events[-1]["type"] == "run_finished"
     finally:
-        REGISTRY._runs.pop(r.id, None)
+        _stop_api_server(server)
+
+
+def test_sdk_sse_reconnects_after_last_complete_event():
+    cursors = []
+
+    class DropOnce(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            cursor = self.headers.get("Last-Event-ID")
+            cursors.append(cursor)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if cursor == "5":
+                self.wfile.write(b'id: 6\ndata: {"type":"tick","n":6}\n\nid: 7\ndata: {"type":"tick"}\n')
+            else:
+                self.wfile.write(b'id: 7\ndata: {"type":"tick",\ndata: "n":7}\n\n'
+                                 b'data: {"type":"run_finished","status":"done"}\n\n')
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DropOnce)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = Client(f"http://127.0.0.1:{server.server_port}")
+        events = list(client._stream_events("run_reconnect", last_event_id=5))
+        assert cursors == ["5", "6"], cursors
+        assert events == [{"type": "tick", "n": 6}, {"type": "tick", "n": 7},
+                          {"type": "run_finished", "status": "done"}], events
+    finally:
         server.shutdown()
         server.server_close()
+
+
+def test_server_deployment_config_and_sdk_cli_failure():
+    with tempfile.TemporaryDirectory() as tmp, FakeOpenAI() as fake:
+        base = Path(tmp)
+        workspace = base / "work"
+        workspace.mkdir()
+        project = workspace / "project"
+        project.mkdir()
+        (workspace / "escape").symlink_to(base, target_is_directory=True)
+        home = base / "state"
+        home.mkdir()
+        (home / "providers.json").write_text(json.dumps({
+            "scripted": {"default": True, "base_url": fake.base_url,
+                         "model": "provider-default", "api_key": "provider-test-key"},
+        }))
+        key_file = base / "keys"
+        key_file.write_text("# deployment credentials\nserver-test-key\n")
+        env = {**os.environ,
+               "INDIECODE_HOME": str(home),
+               "INDIECODE_WORKSPACE_ROOT": str(workspace),
+               "INDIECODE_SERVER_API_KEY_FILE": str(key_file),
+               "INDIECODE_SERVER_SANDBOX": "process",
+               "INDIECODE_BASE_URL": fake.base_url,
+               "INDIECODE_MODEL": "fake-model",
+               "INDIECODE_API_KEY": "provider-test-key",
+               "INDIECODE_SERVER_API_KEY": "server-test-key"}
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "server.py"), "--host", "0.0.0.0", "--port", "0"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert select.select([proc.stdout], [], [], 5)[0], "server did not start"
+            startup = proc.stdout.readline().strip()
+            assert "listening on" in startup, startup
+            port = int(startup.rsplit(":", 1)[-1])
+            url = f"http://127.0.0.1:{port}"
+            for probe, status in (("livez", "ok"), ("readyz", "ready")):
+                with urllib.request.urlopen(f"{url}/{probe}", timeout=2) as response:
+                    assert json.load(response) == {"status": status}
+            cli = [sys.executable, str(ROOT / "sdk.py"), "--server", url]
+            health = subprocess.run(cli, env=env, capture_output=True, text=True, timeout=10)
+            assert health.returncode == 0 and json.loads(health.stdout)["status"] == "ok", health
+            unauthorized = subprocess.run(cli + ["--api-key", "wrong"], env=env,
+                                          capture_output=True, text=True, timeout=10)
+            assert unauthorized.returncode == 1 and "401" in unauthorized.stderr, unauthorized
+            client = Client(url, api_key=env["INDIECODE_SERVER_API_KEY"])
+            default = client.run("What is 2+2?", cwd="project")
+            assert default.status == "done" and fake.requests[-1]["model"] == "provider-default", default
+            (project / "inside.txt").write_text("attached content")
+            (project / "outside.png").symlink_to(key_file)
+            prompt = "Explain @inside.txt @outside.png @../../keys"
+            attachments = client.run(prompt, cwd="project", mode="plan")
+            content = fake.requests[-1]["messages"][-1]["content"]
+            assert attachments.status == "done" and isinstance(content, str)
+            assert "attached content" in content and "@outside.png @../../keys" in content
+            assert "server-test-key" not in content
+            overridden = client.run("What is 2+2?", cwd="project", model="request-model")
+            assert overridden.status == "done" and fake.requests[-1]["model"] == "request-model", overridden
+            for invalid in (str(base), "..", "escape"):
+                try:
+                    client.run("What is 2+2?", cwd=invalid, wait=False)
+                    assert False, f"accepted cwd {invalid} outside the workspace"
+                except urllib.error.HTTPError as error:
+                    assert error.code == 400, error
+
+            # Start a slow run through the CLI, then abort through the SDK.
+            worker = subprocess.Popen(cli + ["please sleep 30", "--cwd", "project", "--mode", "yolo"],
+                                      env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    runs = client.runs(status="running")
+                    if runs:
+                        break
+                    time.sleep(0.05)
+                assert runs and runs[0]["cwd"] == str(project), runs
+                client._post(f'/v1/runs/{runs[0]["id"]}/abort', {})
+                _, stderr = worker.communicate(timeout=15)
+                assert worker.returncode == 1 and "aborted" in stderr, stderr
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.communicate(timeout=5)
+
+            timed = client.run("please sleep 30", cwd="project", mode="yolo", timeout=1)
+            assert timed.status == "failed" and timed.reason == "timeout", timed
+        finally:
+            proc.terminate()
+            _, stderr = proc.communicate(timeout=10)
+            assert proc.returncode == 0, stderr
+
+
+def test_server_metrics_and_readiness_track_worker_queue():
+    active = threading.Event()
+    proceed = threading.Event()
+
+    def worker(run):
+        if run.prompt == "first":
+            run.status = "running"
+            active.set()
+            assert proceed.wait(5)
+            run.finish("done")
+        else:
+            run.finish("failed", "test failure")
+
+    registry = RunRegistry(max_concurrent=1, max_pending=1, max_completed=1)
+    with mock.patch("indiecode.server._run_worker", side_effect=worker):
+        server, port = _start_api_server(registry=registry)
+        url = f"http://127.0.0.1:{port}"
+        client = Client(url)
+        try:
+            client.run("first", wait=False)
+            assert active.wait(2)
+            client.run("second", wait=False)
+            try:
+                client.run("third", wait=False)
+                assert False, "accepted a run after the queue reached capacity"
+            except urllib.error.HTTPError as error:
+                assert error.code == 429, error
+            with urllib.request.urlopen(f"{url}/v1/metrics", timeout=2) as response:
+                metrics = response.read().decode()
+            assert "indiecode_active_runs 1\n" in metrics, metrics
+            assert "indiecode_queue_depth 1\n" in metrics, metrics
+
+            proceed.set()
+            registry.drain(timeout=5)
+            try:
+                client._get("/readyz")
+                assert False, "draining server still reported ready"
+            except urllib.error.HTTPError as error:
+                assert error.code == 503, error
+            assert client._get("/livez")["status"] == "ok"
+            with urllib.request.urlopen(f"{url}/v1/metrics", timeout=2) as response:
+                metrics = response.read().decode()
+            assert "indiecode_active_runs 0\n" in metrics, metrics
+            assert "indiecode_queue_depth 0\n" in metrics, metrics
+            assert 'indiecode_runs_finished_total{outcome="done"} 1\n' in metrics, metrics
+            assert 'indiecode_runs_finished_total{outcome="failed"} 1\n' in metrics, metrics
+            assert 'indiecode_runs_finished_total{outcome="aborted"} 0\n' in metrics, metrics
+            assert 'indiecode_runs_total{status="done"}' not in metrics, metrics
+        finally:
+            proceed.set()
+            _stop_api_server(server)
+
+
+def test_sandbox_assertion_cannot_change_worker_policy():
+    server, port = _start_api_server()
+    try:
+        client = Client(f"http://127.0.0.1:{port}")
+        assert client.health()["sandbox"] == "process"
+        for request, code in (({"sandbox": {"mode": "docker"}}, 409),
+                              ({"sandbox": {"mode": "process"}}, 400),
+                              ({"sandbox": {"network": "host"}}, 400),
+                              ({"resources": {"memory": 1}}, 400)):
+            try:
+                client.run("test", wait=False, **request)
+                assert False, "accepted a request that could change worker policy"
+            except urllib.error.HTTPError as error:
+                assert error.code == code, error
+        assert client.runs() == []
+    finally:
+        _stop_api_server(server)
 
 
 if __name__ == "__main__":

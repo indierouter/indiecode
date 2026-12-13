@@ -1,9 +1,11 @@
 """Subagent routing, profiles, live progress registry, and the `task` tool."""
 import json
 import threading
+import tempfile
 from pathlib import Path
 from .execution_context import _tool_context
 from .mcp import _sanitize_tool_name
+from .tools.common import ensure_private_directory
 from .sessions import _session_stem
 from .state import MAX_ACTIVE_SUBAGENTS, STATE, _emit, _log
 
@@ -22,7 +24,7 @@ what you did, what you changed (file paths), and the outcome. Do not ask
 questions; make reasonable decisions and note assumptions in your report.
 """
 
-SUBAGENT_TOOLS = {"read", "write", "edit", "bash", "search", "ls", "skill"}
+SUBAGENT_TOOLS = {"repo", "read", "write", "edit", "bash", "search", "ls", "skill"}
 SUBAGENT_SEMAPHORE = threading.Semaphore(MAX_ACTIVE_SUBAGENTS)
 
 
@@ -88,6 +90,27 @@ def _resolve_subagent_config(name=None, model=None, tools=None, max_rounds=None,
                              reserve: bool = False):
     """Merge task-call args over a named profile (if any) over the defaults."""
     profile = STATE.SUBAGENT_DEFS.get(name or "", {})
+    resolved_model = model or profile.get("model")
+    resolved_tools = tools if tools is not None else profile.get("tools")
+    if isinstance(resolved_tools, str):
+        try:
+            resolved_tools = json.loads(resolved_tools)
+        except json.JSONDecodeError:
+            resolved_tools = [t.strip() for t in resolved_tools.split(",") if t.strip()]
+    if resolved_tools is not None and (not isinstance(resolved_tools, list)
+                                       or not all(isinstance(t, str) for t in resolved_tools)):
+        raise ValueError("tools must be a list of tool names")
+    if "tools" in profile:
+        ceiling = profile["tools"]
+        if not isinstance(ceiling, list):
+            raise ValueError("profile tools must be a list")
+        resolved_tools = [tool for tool in (resolved_tools or []) if tool in ceiling]
+    for value in (max_rounds, profile.get("max_rounds")):
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError("max_rounds must be a non-negative integer")
+    resolved_rounds = max_rounds or profile.get("max_rounds")
+    if profile.get("max_rounds"):
+        resolved_rounds = min(resolved_rounds, profile["max_rounds"])
     with STATE.SUBAGENT_REGISTRY_LOCK:
         reg = STATE.SUBAGENT_REGISTRY
         if name:
@@ -110,16 +133,6 @@ def _resolve_subagent_config(name=None, model=None, tools=None, max_rounds=None,
                 "name": display, "model": "", "status": "starting",
                 "rounds": 0, "last": "starting", "events": [], "result": ""}
             _prune_subagent_registry_locked()
-    resolved_model = model or profile.get("model")
-    resolved_tools = tools if tools is not None else profile.get("tools")
-    if isinstance(resolved_tools, str):
-        try:
-            resolved_tools = json.loads(resolved_tools)
-        except json.JSONDecodeError:
-            resolved_tools = [t.strip() for t in resolved_tools.split(",") if t.strip()]
-    if not isinstance(resolved_tools, list):
-        resolved_tools = None
-    resolved_rounds = max_rounds if max_rounds is not None else profile.get("max_rounds")
     return display, resolved_model, resolved_tools, resolved_rounds
 
 
@@ -165,13 +178,13 @@ class _SubagentForwarder:
         if kind == "tool_call":
             _reg_event(self.name, "tool", f"{ev[1]} {ev[2]}")
             if STATE.TUI is not None:
-                STATE.TUI.event_queue.put(("subagent_tool", self.name, ev[1], ev[2]))
+                STATE.TUI.event_queue.put(("subagent_tool", self.name, *ev[1:]))
             _emit({"type": "subagent_event", "name": self.name,
                    "kind": "tool_call", "tool": ev[1], "arguments": ev[2]})
         elif kind == "tool_result":
             _reg_event(self.name, "result", f"{ev[1]} {ev[2]}")
             if STATE.TUI is not None:
-                STATE.TUI.event_queue.put(("subagent_tool_result", self.name, ev[1], ev[2]))
+                STATE.TUI.event_queue.put(("subagent_tool_result", self.name, *ev[1:]))
             _emit({"type": "subagent_event", "name": self.name,
                    "kind": "tool_result", "tool": ev[1], "result": ev[2]})
         elif kind == "tool_output":
@@ -211,8 +224,9 @@ def build_subagent_prompt(scratch_dir: Path | None = None) -> str:
     if skills:
         parts.append(f"Available skills (load via the skill tool): {', '.join(skills)}")
     out = "\n\n".join(parts)
-    if len(out) > STATE.SUBAGENT_CONTEXT_MAX:
-        out = out[:STATE.SUBAGENT_CONTEXT_MAX] + "\n…(project context truncated)"
+    context_limit = min(STATE.SUBAGENT_CONTEXT_MAX, max(1024, STATE.CONTEXT_TOKENS // 2)) if STATE.CONTEXT_TOKENS else STATE.SUBAGENT_CONTEXT_MAX
+    if len(out) > context_limit:
+        out = out[:context_limit] + "\n…(project context truncated)"
     return out
 
 
@@ -233,12 +247,13 @@ def tool_task(prompt: str, name: str | None = None, model: str | None = None,
         name, model, tools, max_rounds, reserve=True)
     resolved = resolve_model(prof_model)
     capabilities = _tool_context().get("capabilities") or _core.current_capabilities()
-    allowed = set(prof_tools) if prof_tools is not None else SUBAGENT_TOOLS
+    allowed = set(prof_tools) if prof_tools is not None else set(SUBAGENT_TOOLS)
     allowed &= SUBAGENT_TOOLS | set(capabilities.tools)
     allowed.discard("task")  # recursion can deadlock the admission semaphore
     schemas = [s for s in capabilities.schemas if s["function"]["name"] in allowed]
-    scratch_dir = STATE.SPOOL_DIR / f"task-{_sanitize_tool_name(display)}"
-    scratch_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_directory(STATE.SPOOL_DIR)
+    scratch_dir = Path(tempfile.mkdtemp(dir=STATE.SPOOL_DIR,
+                                       prefix=f"task-{_sanitize_tool_name(display)[:48]}-"))
     messages = [{"role": "system", "content": build_subagent_prompt(scratch_dir=scratch_dir)},
                 {"role": "user", "content": prompt}]
     _log(f"[subagent started: {display}, model={resolved}, tools={sorted(allowed)}]")
@@ -279,7 +294,7 @@ TASK_SCHEMA = {"type": "function", "function": {
                     "parallel subagents. Give every subagent a short snake_case "
                     "name — the user watches progress by name via /agents. If the "
                     "name matches a profile in subagents.json, its model/tools/"
-                    "max_rounds apply (explicit arguments override). The subagent "
+                    "max_rounds apply (explicit tools and rounds may narrow these limits). The subagent "
                     "reports back when done."),
     "parameters": {"type": "object", "properties": {
         "prompt": {"type": "string", "description": "the complete task for the subagent"},

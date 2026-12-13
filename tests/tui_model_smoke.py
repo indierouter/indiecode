@@ -17,6 +17,7 @@ env = dict(os.environ, HARNESS_HOME=HOME, HARNESS_MODEL="qwen4-35b-a3b-iq8r",
            TERM="xterm-256color")
 pid, fd = pty.fork()
 if pid == 0:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # simulate a foreground shell
     os.chdir("/tmp")
     os.execvpe("python3", ["python3", HARNESS], env)
 
@@ -52,6 +53,10 @@ def run_bare(line):
     pump(2)
 
 run_bare("/model")                 # status + auto-fetch the model list
+# Read a full screen after asynchronous discovery to avoid fragmented cell updates.
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 38, 120, 0, 0))
+os.write(fd, b"\x1b[<65;1;1M")
+pump(0.5)
 marks["model_status"] = b"active model" in buf
 marks["models_fetched"] = b"@self:qwen4-35b-a3b-iq8r" in buf and b"ctx 262k" in buf
 run_bare("/providers")             # provider table
@@ -67,9 +72,15 @@ os.write(fd, b"\x1b[<65;1;1M")
 pump(1.5)
 marks["model_switched"] = b"model \xe2\x86\x92 @self:qwen4-35b-a3b-iq8r" in buf[mark:]
 os.write(fd, b"What is 2+2? Answer in one word.\r")  # answer via the provider
-pump(30)
+for _ in range(60):
+    pump(0.5)
+    if b"Four" in buf:
+        pump(0.5)
+        break
 marks["answered"] = b"Four" in buf
-os.write(fd, b"\x03\x03")
+os.write(fd, b"\x03")
+time.sleep(0.2)  # PTY ISIG coalesces simultaneous Ctrl-C signals
+os.write(fd, b"\x03")
 pump(2)
 marks["teardown"] = b"\x1b[?1049l" in buf
 try:

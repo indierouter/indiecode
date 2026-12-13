@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Abort mid-stream in the TUI, then send a follow-up turn. The follow-up
 must succeed (proves no dangling tool_calls / broken history after abort)."""
-import os, pty, select, sys, time, signal
+import os, pty, select, sys, time, signal, tempfile
 from pathlib import Path
 
 HARNESS = os.environ.get("HARNESS_PY", str(Path(__file__).resolve().parent.parent / "harness.py"))
-env = dict(os.environ, HARNESS_MODEL="qwen4-35b-a3b-iq8r", TERM="xterm-256color")
+home = tempfile.TemporaryDirectory()
+env = dict(os.environ, INDIECODE_HOME=home.name, HARNESS_MODEL="qwen4-35b-a3b-iq8r", TERM="xterm-256color")
 pid, fd = pty.fork()
 if pid == 0:
-    os.chdir("/tmp/harness-smoke")
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # simulate a foreground shell
+    os.chdir(home.name)
     os.execvpe("python3", ["python3", HARNESS], env)
 
 import struct, fcntl, termios
@@ -33,27 +35,32 @@ while time.time() - t0 < 120:
         # tool-forcing long task so abort lands mid tool round
         os.write(fd, b"Run bash 'sleep 3 && echo done' then count from 1 to 300 slowly, one number per line.\r")
         phase = 1
-    elif phase == 1 and b"exit 0" in buf:
-        # tool round actually ran (chip shows '[exit 0]'); abort mid-counting
+    elif phase == 1 and (b"exit 0" in buf or any(b"[exit 0]" in journal.read_bytes()
+            for journal in Path(home.name, "sessions").glob("*.jsonl"))):
+        # A frame diff can split the tool chip into separate terminal writes.
+        # The journal confirms the completed tool independently of repaint timing.
         os.write(fd, b"\x03")
         abort_at = now
         phase = 2
     elif phase == 2 and b"aborted" in buf and now > abort_at + 1:
-        os.write(fd, b"What is 2+2? Answer in one word.\r")
+        os.write(fd, b"What is 2+2? Spell it in one capitalized English word.\r")
         phase = 3
     elif phase == 3 and b"Four" in buf:
         time.sleep(0.5)
-        os.write(fd, b"\x03\x03")  # double Ctrl-C quit when idle
+        os.write(fd, b"\x03")
+        time.sleep(0.2)  # PTY ISIG coalesces simultaneous Ctrl-C signals
+        os.write(fd, b"\x03")  # double Ctrl-C quit when idle
         phase = 4
     elif phase == 4 and b"\x1b[?1049l" in buf:
         break
 
 try:
     os.kill(pid, signal.SIGKILL)
-except ProcessError:
+except ProcessLookupError:
     pass
 os.waitpid(pid, 0)
-ok = b"aborted" in buf and b"Four" in buf
+home.cleanup()
+ok = phase == 4 and b"aborted" in buf and b"Four" in buf and b"\x1b[?1049l" in buf
 print("ABORT-RECOVERY PTY:", "PASS" if ok else "FAIL",
       f"(aborted={b'aborted' in buf}, followup answered={b'Four' in buf}, phase={phase})")
 if not ok:

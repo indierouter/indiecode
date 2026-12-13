@@ -181,13 +181,14 @@ class Frame:
         for ch in s:
             # Strip Unicode Cf format chars (bidi overrides like U+202E,
             # zero-width chars) so untrusted strings cannot spoof terminal text.
-            if unicodedata.category(ch) == "Cf":
+            category = unicodedata.category(ch)
+            if category == "Cf":
                 continue
             # Defensive: never write control characters (e.g. leaked ESC
             # bytes) into cells — the diff renderer would emit them raw and
             # the terminal would interpret them as escape sequences,
             # corrupting the display state. Replace with a space.
-            if ord(ch) < 32 or ord(ch) == 127:
+            if category in ("Cc", "Cs"):
                 ch = " "
             w = _ch_width(ch)
             if cx + w > self.cols:
@@ -915,6 +916,12 @@ def read_key(timeout=0.05):
         return ("ctrl", "l")
     if b == b"\x10":
         return ("ctrl", "p")
+    if b == b"\x0b":
+        return ("ctrl", "k")
+    if b == b"\x06":
+        return ("ctrl", "f")
+    if b == b"\x14":
+        return ("ctrl", "t")
     if b == b"\x12":
         return ("ctrl", "r")
     if b == b"\x0e":

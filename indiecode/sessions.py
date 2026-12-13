@@ -2,12 +2,23 @@
 import json
 import os
 import shutil
+import stat
 import subprocess
+import tempfile
+import threading
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from .providers import UsageStats
 from .state import STATE, _log
+from .tools.common import ensure_private_directory, file_lock
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 # ---------------------------------------------------------------- git checkpoints
 # Auto-snapshot the working tree before each turn using pure plumbing: a
@@ -23,36 +34,40 @@ CKPT_REF_PREFIX = "refs/indiecode"
 CKPT_KEEP = 20            # refs retained per session (older refs deleted;
                            # their objects are then gc-able by git itself)
 _CKPT_SEQ = 0             # per-process turn counter
+_CKPT_SEQ_LOCK = threading.Lock()
 
 def _git(args: list, cwd, env_extra: dict | None = None) -> subprocess.CompletedProcess:
     env = {**os.environ, **(env_extra or {})}
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
-                          text=True, env=env, timeout=30)
+    result = subprocess.run(["git", *args], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                            capture_output=True, env=env, timeout=30)
+    result.stdout = result.stdout.decode("utf-8", "surrogateescape")
+    result.stderr = result.stderr.decode("utf-8", "surrogateescape")
+    return result
 
 def git_repo_root(cwd=None) -> Path | None:
     cwd = cwd or STATE.CWD
     try:
         r = _git(["rev-parse", "--show-toplevel"], cwd)
-        if r.returncode == 0 and r.stdout.strip():
-            return Path(r.stdout.strip())
+        if r.returncode == 0 and r.stdout:
+            return Path(r.stdout.rstrip("\n"))
     except (OSError, subprocess.SubprocessError):
         pass
     return None
 
 def _git_dir(root: Path) -> Path:
     r = _git(["rev-parse", "--absolute-git-dir"], root)
-    p = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else root / ".git"
-    return p if p.is_absolute() else (root / p)
+    if r.returncode != 0 or not r.stdout.strip():
+        raise OSError(r.stderr.strip() or "cannot locate the Git directory")
+    return Path(r.stdout.rstrip("\n"))
 
-def _scratch(gitdir: Path) -> tuple:
-    """(env-with-scratch-index, index-path) — pid-suffixed so parallel
-    processes on the same repo can't collide."""
-    idx = gitdir / f"indiecode-scratch-{os.getpid()}"
-    return {"GIT_INDEX_FILE": str(idx)}, idx
+@contextmanager
+def _scratch(root: Path):
+    """Give each Git operation a fresh index, including concurrent calls in one process."""
+    with tempfile.TemporaryDirectory(prefix="indiecode-scratch-", dir=_git_dir(root)) as tmp:
+        yield {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
 
 def git_checkpoint(stem: str, seq: int, cwd=None) -> str | None:
-    """Snapshot the tree; returns the ref name, or None if not a git repo.
-    Ref: refs/indiecode/<session-stem>/<unix>-<seq> (sortable chronologically)."""
+    """Snapshot the tree and publish a unique, chronologically sortable ref."""
     cwd = cwd or STATE.CWD
     if not STATE.CHECKPOINTS_ENABLED:
         return None
@@ -61,27 +76,41 @@ def git_checkpoint(stem: str, seq: int, cwd=None) -> str | None:
     root = git_repo_root(cwd)
     if root is None:
         return None
-    envx, idx = _scratch(_git_dir(root))
-    def g(*a):
-        return _git(list(a), root, envx)
-    ref = f"{CKPT_REF_PREFIX}/{stem}/{int(time.time()):010d}-{seq:04d}"
+    seconds, nanos = divmod(time.time_ns(), 1_000_000_000)
+    ref = f"{CKPT_REF_PREFIX}/{stem}/{seconds:010d}.{nanos:09d}-{seq:04d}-{uuid.uuid4().hex[:12]}"
     try:
-        head = g("rev-parse", "--verify", "HEAD").stdout.strip()
-        seeded = g("read-tree", head) if head else g("read-tree", "--empty")
-        if seeded.returncode != 0 or g("add", "-A", "--", ":/").returncode != 0:
-            return None
-        tree = g("write-tree").stdout.strip()
-        commit_args = [tree, "-m", f"indiecode checkpoint {seq}"]
-        if head:
-            commit_args += ["-p", head]
-        commit = g("commit-tree", *commit_args).stdout.strip()
-        if not commit or g("update-ref", ref, commit).returncode != 0:
-            return None
+        with _scratch(root) as env:
+            def g(*args):
+                return _git(list(args), root, env)
+
+            head = g("rev-parse", "--verify", "--quiet", "HEAD")
+            if head.returncode == 0:
+                parent = head.stdout.strip()
+                seeded = g("read-tree", parent)
+            elif head.returncode == 1 and g("symbolic-ref", "--quiet", "HEAD").returncode == 0:
+                parent = None
+                seeded = g("read-tree", "--empty")
+            else:
+                return None
+            if seeded.returncode != 0 or g("add", "-A", "--", ":/").returncode != 0:
+                return None
+            tree = g("write-tree")
+            if tree.returncode != 0 or not tree.stdout.strip():
+                return None
+            commit_args = [tree.stdout.strip(), "-m", f"indiecode checkpoint {seq}"]
+            if parent:
+                commit_args += ["-p", parent]
+            commit = g("-c", "user.name=indiecode", "-c", "user.email=checkpoint@indiecode.invalid",
+                       "commit-tree", *commit_args)
+            if (commit.returncode != 0 or not commit.stdout.strip()
+                    or g("update-ref", ref, commit.stdout.strip(), "").returncode != 0):
+                return None
     except (OSError, subprocess.SubprocessError):
         return None
-    finally:
-        idx.unlink(missing_ok=True)
-    _ckpt_retire_old(root, stem)
+    try:
+        _ckpt_retire_old(root, stem)
+    except (OSError, subprocess.SubprocessError):
+        pass
     return ref
 
 def ckpt_refs(stem: str, cwd=None) -> list:
@@ -90,8 +119,11 @@ def ckpt_refs(stem: str, cwd=None) -> list:
     root = git_repo_root(cwd)
     if root is None or not stem:
         return []
-    r = _git(["for-each-ref", "--format=%(refname)",
-              f"{CKPT_REF_PREFIX}/{stem}/"], root)
+    try:
+        r = _git(["for-each-ref", "--format=%(refname)",
+                  f"{CKPT_REF_PREFIX}/{stem}/"], root)
+    except (OSError, subprocess.SubprocessError):
+        return []
     return sorted(l for l in r.stdout.splitlines() if l.strip()) if r.returncode == 0 else []
 
 def _ckpt_retire_old(root: Path, stem: str):
@@ -99,23 +131,95 @@ def _ckpt_retire_old(root: Path, stem: str):
     for old in refs[:-CKPT_KEEP] if len(refs) > CKPT_KEEP else []:
         _git(["update-ref", "-d", old], root)
 
-def _git_file_set(root: Path) -> set:
-    """Current on-disk file set (gitignore-aware) via the scratch index."""
-    envx, idx = _scratch(_git_dir(root))
-    try:
-        head = _git(["rev-parse", "--verify", "HEAD"], root, envx).stdout.strip()
-        seeded = (_git(["read-tree", head], root, envx) if head else
-                  _git(["read-tree", "--empty"], root, envx))
-        if (seeded.returncode == 0
-                and _git(["add", "-A", "--", ":/"], root, envx).returncode == 0):
-            r = _git(["ls-files", "-z"], root, envx)
-            if r.returncode == 0:
-                return {p for p in r.stdout.split("\0") if p}
-    finally:
-        idx.unlink(missing_ok=True)
-    return set()
+def _tree_paths(root: Path, ref: str) -> dict[str, str]:
+    tree = _git(["ls-tree", "-r", "-z", ref], root)
+    if tree.returncode != 0:
+        raise OSError(tree.stderr.strip() or f"cannot list files in {ref}")
+    paths = {}
+    for entry in tree.stdout.split("\0"):
+        if entry:
+            info, path = entry.split("\t", 1)
+            paths[path] = info.split(" ", 1)[0]
+    return paths
 
-def git_rewind(ref: str, cwd=None, hard: bool = False) -> str:
+def _check_checkout_paths(root: Path, paths: dict[str, str]):
+    """Detect file/directory conflicts before checkout-index can remove working-tree paths."""
+    checked = set()
+    for rel, mode in paths.items():
+        target = root / rel
+        for parent in reversed(target.relative_to(root).parents):
+            if parent in checked:
+                continue
+            full = root / parent
+            try:
+                if not stat.S_ISDIR(full.lstat().st_mode):
+                    raise OSError(f"checkout is blocked by {full}")
+            except FileNotFoundError:
+                pass
+            checked.add(parent)
+        try:
+            if mode != "160000" and stat.S_ISDIR(target.lstat().st_mode):
+                raise OSError(f"checkout is blocked by directory {target}")
+        except FileNotFoundError:
+            pass
+
+def _extra_stat(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+def _remove_extra(root: Path, rel: str, expected: tuple):
+    """Unlink a saved extra by its pathname, without following symlinks."""
+    target = root / rel
+    if not stat.S_ISREG(expected[2]) and not stat.S_ISLNK(expected[2]):
+        raise OSError(f"cannot remove {target}: file type is not supported")
+    if os.unlink not in os.supports_dir_fd:
+        if target.parent.resolve() != target.parent or _extra_stat(target.lstat()) != expected:
+            raise OSError(f"cannot remove {target}: path changed during rewind")
+        target.unlink()
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        for part in Path(rel).parts[:-1]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        current = os.stat(target.name, dir_fd=fd, follow_symlinks=False)
+        if _extra_stat(current) != expected:
+            raise OSError(f"cannot remove {target}: file changed during rewind")
+        os.unlink(target.name, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+def _checkout_tree(root: Path, commit: str):
+    with _scratch(root) as env:
+        loaded = _git(["read-tree", commit], root, env)
+        if loaded.returncode != 0:
+            raise OSError(loaded.stderr.strip() or "cannot read the checkpoint tree")
+        checked_out = _git(["checkout-index", "-a", "-f"], root, env)
+        if checked_out.returncode != 0:
+            raise OSError(checked_out.stderr.strip() or "cannot check out the checkpoint tree")
+
+def _restore_and_publish(root: Path, commit: str, pre: str, new_paths: list, publish):
+    """Restore the tree and publish the session journal under the same lock."""
+    for rel in new_paths:
+        if os.path.lexists(root / rel):
+            raise OSError(f"the safety checkpoint did not capture {root / rel}")
+    try:
+        _checkout_tree(root, commit)
+        publish(pre)
+    except (OSError, subprocess.SubprocessError, KeyboardInterrupt) as e:
+        try:
+            _checkout_tree(root, pre)
+            for rel in new_paths:
+                path = root / rel
+                if os.path.lexists(path):
+                    _remove_extra(root, rel, _extra_stat(path.lstat()))
+        except (OSError, subprocess.SubprocessError) as recovery:
+            raise OSError(f"{e}. Restoring the safety checkpoint also failed ({recovery})") from e
+        raise OSError(f"{str(e) or 'interrupted'}. Restored the pre-rewind working tree") from e
+
+def git_rewind(ref: str, cwd=None, hard: bool = False, *, publish=None) -> str:
     """Restore working-tree files from a checkpoint ref (scratch index +
     checkout-index; the user's index/HEAD stay untouched). Files created after
     the checkpoint are kept and reported. Takes a pre-rewind safety checkpoint
@@ -124,36 +228,45 @@ def git_rewind(ref: str, cwd=None, hard: bool = False) -> str:
     root = git_repo_root(cwd)
     if root is None:
         return "ERROR: not a git repository — checkpoints unavailable"
-    before = _git_file_set(root)
-    stem = ref[len(CKPT_REF_PREFIX) + 1:].partition("/")[0]
-    pre = git_checkpoint(f"{stem}", 9999, cwd=root)  # safety snapshot (retired like any other)
-    if hard and not pre:
-        return "ERROR: hard rewind requires a pre-rewind safety checkpoint"
-    envx, idx = _scratch(_git_dir(root))
+    pre = None
     try:
-        if (_git(["read-tree", ref], root, envx).returncode != 0
-                or _git(["checkout-index", "-a", "-f"], root, envx).returncode != 0):
-            return f"ERROR: rewind failed (bad ref {ref}?)"
-    finally:
-        idx.unlink(missing_ok=True)
-    snap = _git(["ls-tree", "-r", "--name-only", "-z", ref], root)
-    snap_files = {p for p in snap.stdout.split("\0") if p} if snap.returncode == 0 else set()
-    extras = sorted(before - snap_files)
-    if hard and extras:
-        for rel in extras:
-            target = (root / rel).resolve()
-            try:
-                target.relative_to(root.resolve())
-                if target.is_file() or target.is_symlink():
-                    target.unlink()
-            except (OSError, ValueError):
-                pass
-        extras = []
-        msg = [f"rewound working tree to {ref} (hard: post-checkpoint files deleted)"]
-    else:
-        msg = [f"rewound working tree to {ref}"]
-    if pre:
-        msg.append(f"(pre-rewind state saved as {pre})")
+        with file_lock(root / ".git"):
+            rev = _git(["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], root)
+            if rev.returncode != 0 or not rev.stdout.strip():
+                return f"ERROR: invalid rewind ref: {ref}"
+            commit = rev.stdout.strip()
+            snap = _tree_paths(root, commit)
+            _check_checkout_paths(root, snap)
+            stem = (ref[len(CKPT_REF_PREFIX) + 1:].partition("/")[0]
+                    if ref.startswith(CKPT_REF_PREFIX + "/") else "rewind")
+            pre = git_checkpoint(stem, 9999, cwd=root)
+            if not pre:
+                return "ERROR: rewind requires a pre-rewind safety checkpoint"
+            saved = _tree_paths(root, pre)
+            extras = sorted(saved.keys() - snap.keys())
+            versions = {rel: _extra_stat((root / rel).lstat()) for rel in extras} if hard else {}
+            if publish is None:
+                _checkout_tree(root, commit)
+            else:
+                new_paths = sorted(rel for rel in snap.keys() - saved.keys() if snap[rel] != "160000")
+                _restore_and_publish(root, commit, pre, new_paths, publish)
+            failed = []
+            for rel, version in versions.items():
+                try:
+                    _remove_extra(root, rel, version)
+                except OSError as e:
+                    failed.append(str(e))
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        recovery = f"\n(pre-rewind state saved as {pre})" if pre else ""
+        return f"ERROR: rewind failed: {e}{recovery}"
+    if failed:
+        return (f"ERROR: restored {ref} but could not delete {len(failed)} file(s): "
+                + "; ".join(failed[:10]) + f"\n(pre-rewind state saved as {pre})")
+    msg = [f"rewound working tree to {ref}" +
+           (f" (hard: deleted {len(extras)} post-checkpoint file(s))" if hard else ""),
+           f"(pre-rewind state saved as {pre})"]
+    if hard:
+        return "\n".join(msg)
     if extras:
         shown = ", ".join(extras[:10]) + (" …" if len(extras) > 10 else "")
         msg.append(f"kept {len(extras)} file(s) created after the checkpoint "
@@ -188,8 +301,9 @@ def _session_stem(session) -> str:
 
 def _ckpt_next_seq() -> int:
     global _CKPT_SEQ
-    _CKPT_SEQ += 1
-    return _CKPT_SEQ
+    with _CKPT_SEQ_LOCK:
+        _CKPT_SEQ += 1
+        return _CKPT_SEQ
 
 # ---------------------------------------------------------------- sessions
 
@@ -210,27 +324,95 @@ def _pid_alive(pid: int) -> bool:
 def _session_lock_active(path: Path) -> bool:
     lock = _session_lock_path(path)
     try:
-        return _pid_alive(int(lock.read_text().strip()))
+        with _open_session_lock(lock) as f:
+            return _pid_alive(int(f.read(32).strip()))
     except (OSError, ValueError):
         return False
+
+def _open_session_lock(path: Path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"invalid session lock: {path}")
+        return os.fdopen(fd, encoding="ascii", errors="replace")
+    except BaseException:
+        os.close(fd)
+        raise
+
+def _claim_session_lock(path: Path):
+    lock = _session_lock_path(path)
+    fd, name = tempfile.mkstemp(prefix=".indiecode-lock-", dir=lock.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(str(os.getpid()))
+        with file_lock(lock):
+            try:
+                os.link(name, lock)
+                return
+            except FileExistsError:
+                pass
+            try:
+                with _open_session_lock(lock) as existing:
+                    if fcntl is not None:
+                        fcntl.flock(existing, fcntl.LOCK_EX)
+                    info = os.fstat(existing.fileno())
+                    if not os.path.samestat(info, lock.lstat()):
+                        raise FileExistsError(lock)
+                    try:
+                        pid = int(existing.read(32).strip())
+                    except ValueError:
+                        pid = 0
+                    if _pid_alive(pid):
+                        raise FileExistsError(lock)
+                    lock.unlink()
+            except FileNotFoundError:
+                pass
+            os.link(name, lock)
+    except FileExistsError as e:
+        raise RuntimeError(f"session is active: {path}") from e
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+def _session_records(path: Path, stop: int | None = None):
+    with path.open("rb") as f:
+        offset = 0
+        for line in f:
+            start, offset = offset, offset + len(line)
+            if stop is not None and start >= stop:
+                break
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError):
+                entry = None
+            yield start, entry if isinstance(entry, dict) else None
+
+def _session_entries(path: Path):
+    for _, entry in _session_records(path):
+        yield entry
 
 def read_session_usage(path: Path) -> UsageStats:
     usage = UsageStats()
     try:
-        for line in path.read_text(errors="replace").splitlines():
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if entry.get("type") == "usage" and isinstance(entry.get("totals"), dict):
+        for entry in _session_entries(path):
+            if entry and entry.get("type") == "usage" and isinstance(entry.get("totals"), dict):
                 t = entry["totals"]
-                usage.prompt_tokens = int(t.get("prompt_tokens") or 0)
-                usage.completion_tokens = int(t.get("completion_tokens") or 0)
-                usage.total_tokens = int(t.get("total_tokens") or 0)
-                usage.requests = int(t.get("requests") or 0)
-                if t.get("cost_usd") is not None:
-                    usage.cost_usd = float(t["cost_usd"])
-                    usage.cost_known = True
+                try:
+                    snapshot = UsageStats()
+                    snapshot.prompt_tokens = int(t.get("prompt_tokens") or 0)
+                    snapshot.completion_tokens = int(t.get("completion_tokens") or 0)
+                    snapshot.total_tokens = int(t.get("total_tokens") or 0)
+                    snapshot.requests = int(t.get("requests") or 0)
+                    snapshot.cache_creation_input_tokens = int(t.get("cache_creation_input_tokens") or 0)
+                    snapshot.cache_read_input_tokens = int(t.get("cache_read_input_tokens") or 0)
+                    if t.get("cost_usd") is not None:
+                        snapshot.cost_usd = float(t["cost_usd"])
+                        snapshot.cost_known = True
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                usage = snapshot
     except OSError:
         pass
     return usage
@@ -238,12 +420,8 @@ def read_session_usage(path: Path) -> UsageStats:
 def read_session_codemode_store(path: Path) -> dict:
     store = {}
     try:
-        for line in path.read_text(errors="replace").splitlines():
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if entry.get("type") == "codemode_store" and isinstance(entry.get("store"), dict):
+        for entry in _session_entries(path):
+            if entry and entry.get("type") == "codemode_store" and isinstance(entry.get("store"), dict):
                 store = dict(entry["store"])
     except OSError:
         pass
@@ -252,24 +430,36 @@ def read_session_codemode_store(path: Path) -> dict:
 class Session:
     def __init__(self, path: Path | None = None, messages: list | None = None):
         self.path = path or self._new_path()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(self.path.parent)
         self._closed = False
         self._lock = _session_lock_path(self.path)
+        self._write_lock = threading.RLock()
+        self._pending_prompt = None
+        _claim_session_lock(self.path)
+        self._fp = None
         try:
-            fd_lock = os.open(self._lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            if _session_lock_active(self.path):
-                raise RuntimeError(f"session is active in another process: {self.path}")
-            self._lock.unlink(missing_ok=True)
-            fd_lock = os.open(self._lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd_lock, "w") as f:
-            f.write(str(os.getpid()))
-        try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            self._fp = os.fdopen(fd, "a")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_NONBLOCK", 0)
+            if path is None:
+                flags |= os.O_EXCL
+            self._fp = os.fdopen(os.open(self.path, flags, 0o600), "a", encoding="utf-8")
+            if not stat.S_ISREG(os.fstat(self._fp.fileno()).st_mode):
+                raise OSError(f"not a regular session file: {self.path}")
+            if hasattr(os, "fchmod"):
+                os.fchmod(self._fp.fileno(), 0o600)
+            self._separate_line = False
+            if os.fstat(self._fp.fileno()).st_size:
+                with self.path.open("rb") as existing:
+                    existing.seek(-1, os.SEEK_END)
+                    self._separate_line = existing.read(1) != b"\n"
+            self._initialize(messages)
         except BaseException:
+            if self._fp is not None:
+                self._fp.close()
             self._lock.unlink(missing_ok=True)
             raise
+
+    def _initialize(self, messages):
         self.usage = read_session_usage(self.path) if messages is not None else UsageStats()
         self.codemode_store = read_session_codemode_store(self.path) if messages is not None else {}
         self.todo_state = []
@@ -293,68 +483,195 @@ class Session:
 
     @staticmethod
     def _new_path() -> Path:
-        STATE.SESSION_DIR.mkdir(parents=True, exist_ok=True)
-        return STATE.SESSION_DIR / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{os.getpid()}.jsonl"
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')
+        return STATE.SESSION_DIR / f"{stamp}_{os.getpid()}_{uuid.uuid4().hex}.jsonl"
 
     def _write(self, entry: dict):
-        self._fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        self._fp.flush()
+        with self._write_lock:
+            line = json.dumps(entry, ensure_ascii=False) + "\n"
+            if self._separate_line:
+                self._fp.write("\n")
+                self._fp.flush()
+                self._separate_line = False
+            message = entry.get("message")
+            prompt = (entry.get("type") == "message" and isinstance(message, dict)
+                      and message.get("role") == "user")
+            offset = os.fstat(self._fp.fileno()).st_size if prompt else None
+            self._fp.write(line)
+            self._fp.flush()
+            self._pending_prompt = (offset, message) if prompt else None
 
     def sync(self):
-        if not self._closed:
-            self._fp.flush()
-            try:
-                os.fsync(self._fp.fileno())
-            except OSError:
-                pass
+        with self._write_lock:
+            if not self._closed:
+                self._fp.flush()
+                try:
+                    os.fsync(self._fp.fileno())
+                except OSError:
+                    pass
 
     def append(self, entry: dict):
         self._write(entry)
 
+    def rewind_boundary(self, messages: list) -> int | None:
+        """Pair a new turn with the journal position before its user message."""
+        with self._write_lock:
+            pending, self._pending_prompt = self._pending_prompt, None
+            if pending is not None and messages is self.messages and messages[-1:] == [pending[1]]:
+                return pending[0]
+        return None
+
+    def record_turn_checkpoint(self, ref: str, cwd, boundary: int | None):
+        record = {"type": "checkpoint", "ref": ref}
+        root = git_repo_root(cwd) if boundary is not None else None
+        if root is not None:
+            record.update(conversation_offset=boundary, worktree=str(root))
+        self.append(record)
+
+    def rewind_points(self, root: Path, refs: list[str]) -> dict[str, int]:
+        """Find available checkpoint boundaries on the current conversation branch."""
+        available = set(refs)
+        points = {}
+        for offset, entry in _session_records(self.path):
+            if not entry:
+                continue
+            boundary = entry.get("conversation_offset")
+            if type(boundary) is not int or not 0 <= boundary < offset:
+                continue
+            if entry.get("type") == "checkpoint" and entry.get("worktree") == str(root):
+                ref = entry.get("ref")
+                if isinstance(ref, str) and ref in available:
+                    points[ref] = boundary
+        return points
+
+    def full_rewind(self, ref: str, root: Path, boundary: int) -> tuple[str, bool]:
+        """Back up both sides and publish the shortened journal after Git succeeds."""
+        with self._write_lock:
+            if self._closed:
+                return "ERROR: cannot rewind a closed session", False
+            if not STATE.CHECKPOINTS_ENABLED:
+                return "ERROR: full rewind requires checkpoints to be enabled", False
+            backup = self._new_path()
+            replacement = new_fp = None
+            try:
+                restored = load_session(self.path, stop=boundary)
+                self._prepare_rewind_backup(backup, boundary)
+                fd, name = tempfile.mkstemp(prefix=".indiecode-rewind-", dir=self.path.parent)
+                replacement = Path(name)
+                with os.fdopen(fd, "wb") as destination, backup.open("rb") as source:
+                    remaining = boundary
+                    while remaining:
+                        block = source.read(min(remaining, 1024 * 1024))
+                        if not block:
+                            raise OSError("conversation journal ended before the rewind boundary")
+                        destination.write(block)
+                        remaining -= len(block)
+                    for entry in ({"type": "usage", "totals": self.usage.snapshot()},
+                                  {"type": "codemode_store", "store": self.codemode_store}):
+                        destination.write((json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
+                    destination.flush()
+                    os.fsync(destination.fileno())
+                new_fp = replacement.open("a", encoding="utf-8")
+
+                def publish(safety_ref):
+                    record = {"type": "conversation_rewind", "ref": ref, "safety_ref": safety_ref,
+                              "conversation_offset": boundary, "backup_session": backup.stem}
+                    new_fp.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    new_fp.flush()
+                    os.fsync(new_fp.fileno())
+                    os.replace(replacement, self.path)
+
+                result = git_rewind(ref, cwd=root, publish=publish)
+                backup_message = f"Pre-rewind conversation saved as session {backup.stem}."
+                if result.startswith("ERROR:"):
+                    return f"{result}\n{backup_message}", False
+                old_fp, self._fp, new_fp = self._fp, new_fp, None
+                self.messages[:] = restored
+                self.todo_state = []
+                self._pending_prompt = None
+                self._separate_line = False
+                try:
+                    old_fp.close()
+                except OSError:
+                    pass
+                return (f"{result}\nRewound conversation to before the selected turn.\n"
+                        f"{backup_message}", True)
+            except (OSError, ValueError, RuntimeError, RecursionError) as e:
+                backup_message = f"\nPre-rewind conversation saved as session {backup.stem}." if backup.exists() else ""
+                return f"ERROR: cannot prepare conversation rewind ({e}){backup_message}", False
+            finally:
+                if new_fp is not None:
+                    new_fp.close()
+                if replacement is not None:
+                    replacement.unlink(missing_ok=True)
+
+    def _prepare_rewind_backup(self, backup: Path, boundary: int):
+        ensure_private_directory(backup.parent)
+        with self.path.open("rb") as source:
+            if boundary:
+                source.seek(boundary - 1)
+                if source.read(1) != b"\n":
+                    raise ValueError("the turn's conversation boundary is damaged")
+            entry = json.loads(source.readline().decode("utf-8"))
+            if (not isinstance(entry, dict) or entry.get("type") != "message"
+                    or not isinstance(entry.get("message"), dict) or entry["message"].get("role") != "user"):
+                raise ValueError("the turn's conversation boundary is damaged")
+            source.seek(0)
+            fd, name = tempfile.mkstemp(prefix=".indiecode-rewind-backup-", dir=backup.parent)
+            try:
+                with os.fdopen(fd, "wb") as destination:
+                    shutil.copyfileobj(source, destination)
+                    destination.flush()
+                    os.fsync(destination.fileno())
+                os.replace(name, backup)
+            finally:
+                Path(name).unlink(missing_ok=True)
+
     def close(self):
-        if self._closed:
-            return
-        self.sync()
-        self._closed = True
-        try:
-            self._fp.close()
-        finally:
-            self._lock.unlink(missing_ok=True)
+        with self._write_lock:
+            if self._closed:
+                return
+            try:
+                self.sync()
+            finally:
+                self._closed = True
+                try:
+                    self._fp.close()
+                finally:
+                    self._lock.unlink(missing_ok=True)
 
 
-def load_session(path: Path) -> list:
+def load_session(path: Path, *, stop: int | None = None) -> list:
     """Load a session, skipping malformed/truncated JSONL lines and repairing
     interrupted tool calls. A crash-damaged last line must not block resume."""
     from . import core as _core
     messages = [{"role": "system", "content": STATE.SYSTEM_PROMPT or _core.build_system_prompt()}]
     bad = 0
     try:
-        lines = path.read_text(errors="replace").splitlines()
-    except OSError as e:
-        raise RuntimeError(f"cannot read session {path}: {e}") from e
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            bad += 1
-            continue
-        if entry.get("type") == "message" and isinstance(entry.get("message"), dict):
-            messages.append(entry["message"])
-        elif entry.get("type") == "compaction" and entry.get("summary"):
-            if isinstance(entry.get("kept"), list):
-                kept = entry["kept"]
-            else:
+        for _, entry in _session_records(path, stop):
+            if entry is None:
+                bad += 1
+                continue
+            if entry.get("type") == "message" and isinstance(entry.get("message"), dict):
+                messages.append(entry["message"])
+                continue
+            summary = entry.get("summary")
+            if entry.get("type") != "compaction" or not isinstance(summary, str) or not summary:
+                continue
+            kept = entry.get("kept")
+            if not isinstance(kept, list):
                 replaced = entry.get("replaced")
                 kept = (messages[1 + replaced:]
-                        if isinstance(replaced, int) and replaced > 0
-                        and 1 + replaced < len(messages) else [])
-            # Mirror maybe_compact(): system + summary-user + kept tail, with no
-            # fake assistant ack (keeps replay identical to the live compacted context).
-            messages = [messages[0],
-                        {"role": "user", "content": "[Context compacted. Summary:]\n" + entry["summary"]}] + kept
+                        if isinstance(replaced, int) and 0 < replaced < len(messages) - 1 else [])
+            messages = [messages[0], {"role": "user", "content": "[Context compacted. Summary:]\n" + summary}]
+            messages.extend(message for message in kept if isinstance(message, dict))
+    except OSError as e:
+        raise RuntimeError(f"cannot read session {path}: {e}") from e
     _core.repair_tool_call_pairs(messages)
+    from .policy import filter_output
+    for message in messages:
+        if message.get("role") == "tool" and isinstance(message.get("content"), str):
+            message["content"] = filter_output(message["content"])
     if bad:
         _log(f"[session recovery: skipped {bad} malformed line(s) in {path.name}]")
     return messages
@@ -384,15 +701,14 @@ def latest_session() -> Path | None:
 
 def _delete_session_checkpoints(path: Path):
     try:
-        for line in path.read_text(errors="replace").splitlines():
-            entry = json.loads(line)
-            if entry.get("type") == "header" and entry.get("cwd"):
+        for entry in _session_entries(path):
+            if entry and entry.get("type") == "header" and isinstance(entry.get("cwd"), str):
                 root = git_repo_root(Path(entry["cwd"]))
                 if root:
                     for ref in ckpt_refs(path.stem, cwd=root):
                         _git(["update-ref", "-d", ref], root)
                 return
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
 
 def gc_state(days: int = 30, current: Path | None = None,
@@ -432,9 +748,11 @@ def gc_state(days: int = 30, current: Path | None = None,
             survivors = []
             for p in directory.iterdir():
                 try:
-                    if not p.is_file():
+                    if p.name.startswith(".") or (directory == STATE.SESSION_DIR and p.suffix != ".jsonl"):
                         continue
-                    st = p.stat()
+                    st = p.lstat()
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
                     locked = (p == current) or _session_lock_active(p)
                     if not locked and st.st_mtime < cutoff:
                         if _unlink(directory, p):
@@ -498,10 +816,18 @@ def cmd_sessions(arg: str, current: "Session") -> str:
         if len(parts) != 2:
             return "usage: /sessions export PATH"
         target = Path(parts[1]).expanduser()
-        current._fp.flush()
-        os.fsync(current._fp.fileno())
-        shutil.copyfile(current.path, target)
-        os.chmod(target, 0o600)
+        if target.resolve() == current.path.resolve() or target.resolve() == current._lock.resolve():
+            return "ERROR: export destination is in use by the current session"
+        current.sync()
+        fd, temp_name = tempfile.mkstemp(prefix=".indiecode-export-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as destination, current.path.open("rb") as source:
+                shutil.copyfileobj(source, destination)
+                destination.flush()
+                os.fsync(destination.fileno())
+            os.replace(temp_name, target)
+        finally:
+            Path(temp_name).unlink(missing_ok=True)
         return f"exported current session to {target}"
     if parts and parts[0] == "search":
         needle = " ".join(parts[1:]).casefold()
@@ -510,8 +836,9 @@ def cmd_sessions(arg: str, current: "Session") -> str:
         matches = []
         for p in list_sessions():
             try:
-                if needle in p.read_text(errors="replace").casefold():
-                    matches.append(p.stem)
+                with p.open(encoding="utf-8", errors="replace") as f:
+                    if any(needle in line.casefold() for line in f):
+                        matches.append(p.stem)
             except OSError:
                 pass
         return "matching sessions:\n" + "\n".join(matches[-20:]) if matches else "no matching sessions"

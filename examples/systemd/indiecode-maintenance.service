@@ -1,0 +1,8 @@
+[Unit]
+Description=Review maintenance work for the selected project
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/src/project
+ExecStart=%h/.local/bin/ic run --background --enqueue-only --plan --timeout 600 --max-rounds 8 "Review maintenance needs and prioritize the next three checks"
+UMask=0077

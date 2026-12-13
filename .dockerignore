@@ -1,0 +1,9 @@
+*
+!indiecode/
+!indiecode/**/*.py
+!ic
+!server.py
+!sdk.py
+!harness.py
+**/__pycache__/
+**/*.pyc

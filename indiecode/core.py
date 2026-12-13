@@ -2,7 +2,6 @@
 """Core orchestration: skills, plugins/hooks, memory, todo, capabilities,
 context compaction, agent loop, turn execution, and CLI entrypoint."""
 
-import argparse
 import atexit
 import base64
 import difflib
@@ -14,10 +13,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,7 +43,6 @@ from .state import (
     PRUNE_HEAD,
     PRUNE_TAIL,
     PRUNE_THRESHOLD,
-    REASONING_EFFORT_LEVELS,
     SPOOL_MAX_BYTES,
     STATE,
     __version__,
@@ -62,7 +61,9 @@ from .state import (
     strip_ansi,
     yellow,
 )
-from .tools.common import ToolResult, file_lock, write_private_json
+from .tools.common import ToolResult, ensure_private_directory, file_lock, write_private_json, write_private_text
+from . import operations, workflows
+from .cli import build_arg_parser, validate_options
 from .tools.file_ops import (
     _BG_JOBS,
     _BG_JOBS_LOCK,
@@ -381,7 +382,7 @@ def load_json_hooks(registry: PluginRegistry, strict: bool = False):
             _log(f"[project {path.name} skipped: project not trusted (use --trust)]")
             continue
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(workflows.extension_bytes(path))
             if not isinstance(data, dict):
                 raise ValueError("hooks.json root must be an object mapping hook events to lists")
             for event, items in data.items():
@@ -427,7 +428,7 @@ def load_plugins(registry: PluginRegistry, strict: bool = False):
                 # bytecode caches during hot reload.
                 mod = types.ModuleType(f"myharness_plugin_{f.stem}")
                 mod.__file__ = str(f)
-                exec(compile(f.read_text(), str(f), "exec"), mod.__dict__)
+                exec(compile(workflows.extension_bytes(f), str(f), "exec"), mod.__dict__)
                 declared_api = getattr(mod, "PLUGIN_API_VERSION", 1)
                 if declared_api != PluginRegistry.api_version:
                     raise ValueError(f"plugin API {declared_api} != harness API {PluginRegistry.api_version}")
@@ -454,7 +455,7 @@ def expand_file_references(text: str, base: Path,
     paths, `..` traversal, and symlinks that resolve outside `confined_root`."""
     root_resolved = confined_root.resolve() if confined_root is not None else None
     def repl(m):
-        ref = m.group(1)
+        ref = m.group(1) or m.group(2)
         if ref in STATE.SUBAGENT_DEFS:
             return m.group(0)
         if root_resolved is not None and ref.startswith("/"):
@@ -470,10 +471,10 @@ def expand_file_references(text: str, base: Path,
             if resolved.is_file() and resolved.stat().st_size < 64 * 1024:
                 return (f'<file path="{ref}">\n'
                         f'{resolved.read_text(errors="replace")}\n</file>')
-        except OSError:
+        except (OSError, RuntimeError):
             pass
         return m.group(0)
-    return re.sub(r"@([\w./\-]+)", repl, text)
+    return re.sub(r'@(?:"([^"\n]+)"|([\w./\-]+))', repl, text)
 
 def load_instruction_files() -> list:
     """Hierarchical instruction files, lowest precedence first:
@@ -572,10 +573,11 @@ def _paste_clipboard_image() -> tuple:
             if r.returncode == 0 and r.stdout.startswith(b"\x89PNG"):
                 if len(r.stdout) > IMAGE_MAX_BYTES:
                     return None, f"clipboard image exceeds {IMAGE_MAX_BYTES // (1024 * 1024)}MB limit"
-                STATE.SPOOL_DIR.mkdir(parents=True, exist_ok=True)
-                out = STATE.SPOOL_DIR / f"paste-{int(time.time() * 1000)}.png"
-                out.write_bytes(r.stdout)
-                return out, ""
+                ensure_private_directory(STATE.SPOOL_DIR)
+                with tempfile.NamedTemporaryFile(dir=STATE.SPOOL_DIR, prefix="paste-",
+                                                 suffix=".png", delete=False) as out:
+                    out.write(r.stdout)
+                return Path(out.name), ""
         except (OSError, subprocess.SubprocessError):
             continue
     return None, "no PNG image on clipboard (drag-and-drop an image file or type @path/to/image.png)"
@@ -583,6 +585,7 @@ def _paste_clipboard_image() -> tuple:
 def make_user_message(text: str, base: Path | None = None):
     """Build user content; @image.png (or @"path with spaces.png") becomes image_url parts."""
     base = base or STATE.CWD
+    confined = STATE.CWD if STATE.WORKER_MODE else None
     images = []
     def attach(match):
         ref = match.group(1) or match.group(2)
@@ -590,15 +593,19 @@ def make_user_message(text: str, base: Path | None = None):
             return match.group(0)
         p = Path(ref) if ref.startswith("/") else base / ref
         try:
+            if confined is not None:
+                p = p.resolve()
+                if ref.startswith("/") or not p.is_relative_to(confined):
+                    return match.group(0)
             if not p.is_file() or p.stat().st_size > IMAGE_MAX_BYTES:
                 return match.group(0)
             data = base64.b64encode(p.read_bytes()).decode("ascii")
-        except OSError:
+        except (OSError, RuntimeError):
             return match.group(0)
         images.append({"type": "image_url", "name": ref,
-                       "image_url": {"url": f"data:{IMAGE_MIME[p.suffix.lower()]};base64,{data}"}})
+                       "image_url": {"url": f"data:{IMAGE_MIME[Path(ref).suffix.lower()]};base64,{data}"}})
         return f"[attached image: {ref}]"
-    expanded = expand_file_references(IMAGE_REF_RE.sub(attach, text), base)
+    expanded = expand_file_references(IMAGE_REF_RE.sub(attach, text), base, confined_root=confined)
     if not images:
         return expanded
     return ([{"type": "text", "text": expanded}] if expanded.strip() else []) + images
@@ -639,18 +646,15 @@ def tool_memory(action: str = "read", content: str = "", scope: str = "user") ->
     if action == "add":
         if not content.strip():
             return "ERROR: empty memory entry"
-        target.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(str(target)):
             existing = (target.read_text(errors="replace")
                         if target.is_file() else "# Memory\n")
-            target.write_text(existing + f"- {content.strip()}\n",
-                              errors="replace")
+            write_private_text(target, existing + f"- {content.strip()}\n")
         return f"saved to {scope} memory ({target})"
     if action == "replace":
-        target.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(str(target)):
             body = content.rstrip() + "\n" if content.strip() else "# Memory\n"
-            target.write_text(body, errors="replace")
+            write_private_text(target, body)
         return f"replaced {scope} memory ({target})"
     if action == "delete":
         needle = content.strip()
@@ -663,7 +667,7 @@ def tool_memory(action: str = "read", content: str = "", scope: str = "user") ->
             kept = [ln for ln in lines if needle.lower() not in ln.lower()]
             removed = len(lines) - len(kept)
             if removed:
-                target.write_text("".join(kept), errors="replace")
+                write_private_text(target, "".join(kept))
         return f"removed {removed} line(s) from {scope} memory ({target})"
     if action == "read":
         return (target.read_text(errors="replace")
@@ -878,13 +882,17 @@ def current_capabilities() -> CapabilitySnapshot:
 
 def build_capabilities(reuse_mcp=None, strict=False) -> CapabilitySnapshot:
     registry = PluginRegistry()
-    if strict:
+    if STATE.NO_EXTENSIONS:
+        reuse_mcp = []
+    elif strict:
         load_plugins(registry, strict=True)
         load_json_hooks(registry, strict=True)
     else:
         load_plugins(registry)
         load_json_hooks(registry)
     tools, schemas = dict(BASE_TOOLS), list(BASE_TOOL_SCHEMAS)
+    tools["repo"] = workflows.repo_tool
+    schemas.append(workflows.REPO_SCHEMA)
     tools.update({"skill": tool_skill, "task": _subagents.tool_task,
                   "memory": tool_memory, "todo": tool_todo,
                   "jobs": tool_jobs, "session_info": tool_session_info,
@@ -941,8 +949,10 @@ def init():
         return
     STATE._INITIALIZED = True
     _providers.load_providers()  # must precede detect_context_tokens
+    if getattr(STATE, "FALLBACK_MODEL", None):
+        _providers._resolve_model_target(STATE.FALLBACK_MODEL)
     if not STATE.CONTEXT_TOKENS:
-        detected = _providers.detect_context_tokens(STATE.MODEL)
+        detected = _providers.detect_context_tokens()
         if detected:
             STATE.CONTEXT_TOKENS = detected
             _log(f"[context window: {STATE.CONTEXT_TOKENS} tokens (from API)]")
@@ -953,7 +963,7 @@ def init():
     _subagents.load_subagent_defs()
     _providers.load_prices()
     load_theme()
-    install_capabilities(build_capabilities())
+    install_capabilities(build_capabilities(strict=STATE.STRICT_EXTENSIONS))
     atexit.register(shutdown_mcp)
 
 def reload_capabilities(kind: str = "all") -> str:
@@ -1127,37 +1137,42 @@ def maybe_compact(messages: list, session: "Session | None" = None,
     budget (or forced), summarize older history via the model.
     When a session is given, the compaction entry is persisted so --resume
     replays the summary instead of the full history."""
-    if not force and estimate_tokens(messages) <= STATE.CONTEXT_TOKENS - STATE.COMPACTION_RESERVE:
+    budget = STATE.CONTEXT_TOKENS - min(STATE.COMPACTION_RESERVE, STATE.CONTEXT_TOKENS // 4)
+    if not force and estimate_tokens(messages) <= budget:
         return messages
-    n = prune_tool_results(messages)
+    n = workflows.deduplicate(messages) + prune_tool_results(messages)
     if n:
-        _log(f"[pruned {n} oversized tool result(s)]")
+        _log(f"[pruned {n} duplicate or oversized tool result(s)]")
         _emit({"type": "prune", "count": n})
-    if not force and estimate_tokens(messages) <= STATE.CONTEXT_TOKENS - STATE.COMPACTION_RESERVE:
+    if not force and estimate_tokens(messages) <= budget:
         return messages  # pruning relieved the pressure; skip summarization
-    # find split point: keep recent messages worth <= COMPACTION_KEEP_RECENT tokens
-    keep_budget = (STATE.COMPACTION_KEEP_RECENT // 2) if force else STATE.COMPACTION_KEEP_RECENT
-    keep_from = len(messages)
-    kept = 0
-    for i in range(len(messages) - 1, 0, -1):
-        kept += _estimate_message_tokens(messages[i])
-        if kept > keep_budget:
-            keep_from = i + 1
+    # Keep the latest request verbatim, even on a tiny model or a forced retry.
+    # The suffix starts at a message boundary including the entire last tool batch.
+    if len(messages) <= 2:
+        return messages
+    request = next((i for i in range(len(messages) - 1, 0, -1)
+                    if messages[i].get("role") == "user"), None)
+    keep_budget = min(STATE.COMPACTION_KEEP_RECENT, max(1, budget // 2))
+    if force:
+        keep_budget //= 2
+    keep_from = len(messages) - 1
+    kept = _estimate_message_tokens(messages[keep_from])
+    while keep_from > 1:
+        size = _estimate_message_tokens(messages[keep_from - 1])
+        if kept + size > keep_budget:
             break
-    # never split an assistant tool_calls message from its tool results:
-    # advance the boundary past any orphaned tool messages (API would 400)
-    while keep_from < len(messages) and messages[keep_from].get("role") == "tool":
-        keep_from += 1
-    if force and (keep_from <= 1 or keep_from >= len(messages)) and len(messages) > 2:
-        # Forced overflow recovery: keep only the latest non-tool turn
-        cand = max(2, len(messages) - 1)
-        while cand < len(messages) and messages[cand].get("role") == "tool":
-            cand += 1
-        if 1 < cand < len(messages):
-            keep_from = cand
-    if keep_from <= 1:
-        return messages  # nothing old enough to summarize
-    old = messages[1:keep_from]
+        kept += size
+        keep_from -= 1
+    if keep_from == 1 and request is not None:
+        keep_from = request
+    while keep_from > 1 and messages[keep_from].get("role") == "tool":
+        keep_from -= 1
+    old = [m for i, m in enumerate(messages[1:keep_from], 1) if i != request]
+    if not old:
+        return messages
+    tail = messages[keep_from:]
+    if request is not None and request < keep_from:
+        tail = [messages[request], *tail]
     transcript = []
     for m in old:
         role = m.get("role")
@@ -1178,11 +1193,7 @@ def maybe_compact(messages: list, session: "Session | None" = None,
             compact_rt = runtime
     if compact_rt is not None and compact_rt.reasoning_effort and compact_rt.reasoning_effort != "none":
         # Disable extended reasoning during summarization for 2-4x faster compaction
-        compact_rt = _providers.RuntimeState(
-            compact_rt.base_url, compact_rt.api_key, compact_rt.model_id,
-            compact_rt.abort_evt, compact_rt.usage, compact_rt.session,
-            compact_rt.local_state, compact_rt.request_timeout,
-            compact_rt.model_capabilities, "none", compact_rt.session_trust)
+        compact_rt = replace(compact_rt, reasoning_effort="none")
     try:
         summary, _, _ = _providers.chat(
             [{"role": "system", "content": SUMMARIZATION_PROMPT},
@@ -1219,12 +1230,12 @@ def maybe_compact(messages: list, session: "Session | None" = None,
         except Exception as e:
             _log(f"[on_compact hook error: {e}]")
     entry = {"type": "compaction", "summary": summary, "replaced": len(old),
-             "kept": messages[keep_from:], "fallback": fallback}
+             "kept": tail, "fallback": fallback}
     _emit(entry)
     if session is not None:
         session.append(entry)
     return [messages[0],
-            {"role": "user", "content": "[Context compacted. Summary of earlier conversation:]\n" + summary}] + messages[keep_from:]
+            {"role": "user", "content": "[Context compacted. Summary of earlier conversation:]\n" + summary}] + tail
 
 # ---------------------------------------------------------------- agent loop
 
@@ -1247,9 +1258,11 @@ def _execute_one_tool_result(name: str, args_json: str, abort_evt=None,
                                   duration_s=round(time.monotonic() - started, 3))
     try:
         try:
-            args = json.loads(args_json or "{}")
-        except json.JSONDecodeError as e:
+            args = json.loads("{}" if args_json == "" else args_json)
+        except (json.JSONDecodeError, TypeError) as e:
             return fail(f"ERROR: invalid JSON arguments: {e}")
+        if not isinstance(args, dict):
+            return fail("ERROR: tool arguments must be a JSON object")
         if allowed_tools is not None and name not in allowed_tools:
             return fail(f"ERROR: tool '{name}' is not allowed for this agent")
         fn = capabilities.tools.get(name)
@@ -1292,7 +1305,11 @@ def _execute_one_tool_result(name: str, args_json: str, abort_evt=None,
             except Exception:
                 replacement = None
             if isinstance(replacement, str) and replacement:
-                result = ToolResult.from_text(replacement, **meta)
+                # A hook annotation cannot turn a failed command into a success.
+                result.text = replacement
+                if not result.ok or replacement.startswith("ERROR:"):
+                    result.ok = False
+                    result.error = replacement
         result.metadata["duration_s"] = round(time.monotonic() - started, 3)
         return result
     finally:
@@ -1321,7 +1338,7 @@ def _execute_tool_calls(tool_calls: list, abort_evt=None, event_queue=None,
     if task_calls:
         if before_mutate is not None:
             before_mutate()
-        with ThreadPoolExecutor(max_workers=min(len(task_calls), 8)) as ex:
+        with ThreadPoolExecutor(max_workers=workflows.task_parallelism(len(task_calls))) as ex:
             futs = {ex.submit(_execute_one_tool_result, tc["function"]["name"],
                               tc["function"]["arguments"], abort_evt,
                               event_queue, tc["id"], capabilities, runtime,
@@ -1370,6 +1387,10 @@ def _execute_tool_calls(tool_calls: list, abort_evt=None, event_queue=None,
             i += 1
     return results
 
+class RoundLimitError(RuntimeError):
+    """The model still requested work when the turn budget ran out."""
+
+
 def _agent_loop_impl(messages: list, tool_schemas: list, model: str | None = None,
                max_rounds: int = STATE.MAX_TOOL_ROUNDS, session: "Session | None" = None,
                compact: bool = True, stream: bool = True,
@@ -1394,7 +1415,7 @@ def _agent_loop_impl(messages: list, tool_schemas: list, model: str | None = Non
                     steer = steering_q.get_nowait()
                 except queue.Empty:
                     break
-                user_content = make_user_message(steer)
+                user_content = steer if STATE.RPC_SINK else make_user_message(steer)
                 messages.append({"role": "user", "content": user_content})
                 if session is not None:
                     session.append({"type": "message",
@@ -1454,7 +1475,7 @@ def _agent_loop_impl(messages: list, tool_schemas: list, model: str | None = Non
             return content or ""
         for tc in tool_calls:
             _emit({"type": "tool_call", "name": tc["function"]["name"],
-                   "arguments": tc["function"]["arguments"]})
+                   "arguments": tc["function"]["arguments"], "tool_call_id": tc["id"]})
             if event_queue is not None:
                 event_queue.put(("tool_call", tc["function"]["name"],
                                  tc["function"]["arguments"], tc["id"]))
@@ -1466,6 +1487,7 @@ def _agent_loop_impl(messages: list, tool_schemas: list, model: str | None = Non
                                        session_stem=session_stem)
         for tc in tool_calls:
             result = results.get(tc["id"]) or ToolResult.failure("ERROR: no result")
+            result.text = workflows.filter_output(result.text)
             tool_msg = {"role": "tool", "tool_call_id": tc["id"],
                         "name": tc["function"]["name"], "content": result.text}
             messages.append(tool_msg)
@@ -1476,7 +1498,7 @@ def _agent_loop_impl(messages: list, tool_schemas: list, model: str | None = Non
                    "result": result.text, "metadata": result.metadata})
             if event_queue is not None:
                 event_queue.put(("tool_result", tc["function"]["name"],
-                                 result.text[:500]))
+                                 result.text, tc["id"], result.ok))
         # loop detection: same tool + normalized JSON args repeated -> nudge the model
         reminders = []
         for tc in tool_calls:
@@ -1494,7 +1516,7 @@ def _agent_loop_impl(messages: list, tool_schemas: list, model: str | None = Non
                     "not making progress, try a different approach.")
         if reminders:
             messages.append({"role": "user", "content": "\n".join(reminders)})
-    return "[stopped: max tool rounds reached]"
+    raise RoundLimitError("maximum tool rounds reached")
 
 def agent_loop(*args, capabilities=None, **kwargs) -> str:
     """Retain one capability snapshot for the full run, including exceptions."""
@@ -1575,12 +1597,20 @@ def _apply_user_prompt_hooks(messages: list, caps: CapabilitySnapshot) -> str | 
     return None
 
 def run_turn(messages: list, session: "Session", event_queue=None,
-             steering_q=None, abort_evt=None, max_rounds: int | None = None) -> str:
+             steering_q=None, abort_evt=None, max_rounds: int | None = None,
+             verification=None) -> str:
     caps = current_capabilities()
     if messages and messages[0].get("role") == "system" and caps.system_prompt:
-        messages[0]["content"] = caps.system_prompt  # reload applies at turn boundary
+        from .knowledge import recall
+        messages[0]["content"] = caps.system_prompt + recall(messages)
+    if session is not None:
+        session.blocked = False
+    turn_rewind = session.rewind_boundary(messages) if hasattr(session, "rewind_boundary") else None
+    verification = verification or operations.project_verification()
     blocked = _apply_user_prompt_hooks(messages, caps)
     if blocked is not None:
+        if session is not None:
+            session.blocked = True
         reply = f"[blocked by on_user_prompt hook: {blocked}]"
         msg = {"role": "assistant", "content": reply}
         messages.append(msg)
@@ -1608,6 +1638,8 @@ def run_turn(messages: list, session: "Session", event_queue=None,
         def _bg_ckpt():
             try:
                 ckpt_holder[0] = _sessions.git_checkpoint(stem, seq, cwd=cwd_snap)
+                if not ckpt_holder[0] and _sessions.git_repo_root(cwd_snap):
+                    _log("[checkpoint failed. This turn has no new recovery point.]")
             finally:
                 ckpt_done.set()
         threading.Thread(target=_bg_ckpt, daemon=True).start()
@@ -1620,13 +1652,19 @@ def run_turn(messages: list, session: "Session", event_queue=None,
             ckpt_recorded[0] = True
             if ckpt_holder[0]:
                 _emit({"type": "checkpoint", "ref": ckpt_holder[0]})
-                if session is not None:
+                if hasattr(session, "record_turn_checkpoint"):
+                    session.record_turn_checkpoint(ckpt_holder[0], cwd_snap, turn_rewind)
+                elif session is not None:
                     session.append({"type": "checkpoint", "ref": ckpt_holder[0]})
 
     direct_agent, direct_prompt = _parse_direct_agent_tag(messages)
     try:
         if direct_agent is not None:
             _await_ckpt()
+            decision, reason = _permissions.check_permission(
+                "task", {"name": direct_agent, "prompt": direct_prompt})
+            if decision != "allow":
+                raise PermissionError(reason)
             if not direct_prompt:
                 result = f"usage: @{direct_agent} <task for {direct_agent}>"
             else:
@@ -1665,6 +1703,18 @@ def run_turn(messages: list, session: "Session", event_queue=None,
                 session.sync()
         raise
     _await_ckpt()
+    if verification:
+        if abort_evt is not None and abort_evt.is_set():
+            raise KeyboardInterrupt
+        token = _TOOL_CONTEXT.set({"abort_evt": abort_evt})
+        try:
+            success = operations.verify(*verification)
+            if session is not None:
+                session.append({"type": "verification", "ok": success})
+            if not success:
+                raise operations.VerificationError("verification failed" + operations.verification_detail.get())
+        finally:
+            _TOOL_CONTEXT.reset(token)
     if session is not None and hasattr(session, "sync"):
         session.sync()
     ckpt = ckpt_holder[0]
@@ -1756,59 +1806,6 @@ def tui_repl(session):
         tui.session.close()
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="ic",
-        description="indiecode (indiecode.ai) — an independent, single-file, stdlib-only "
-                    "coding-agent harness for any OpenAI-compatible endpoint.",
-        epilog="Config: INDIECODE_HOME / INDIECODE_BASE_URL / INDIECODE_MODEL / "
-               "INDIECODE_API_KEY / INDIECODE_CWD / INDIECODE_EFFORT / "
-               "INDIECODE_CONTEXT_TOKENS / INDIECODE_MODE (legacy HARNESS_* supported); "
-               "~/.indiecode/permissions.json for allow/deny rules.")
-    p.add_argument("prompt", nargs="*", metavar="PROMPT",
-                   help="one-shot prompt; omit for the interactive REPL/TUI")
-    p.add_argument("-r", "--resume", nargs="?", const="latest", metavar="ID",
-                   help="resume the latest session, or a session ID/prefix from /sessions")
-    p.add_argument("--json", action="store_true",
-                   help="print JSONL events instead of UI output")
-    p.add_argument("--plan", action="store_true",
-                   help="plan mode: read-only tools only")
-    p.add_argument("--yolo", action="store_true",
-                   help="yolo mode: approve everything, no confirmations")
-    p.add_argument("--trust", action="store_true",
-                   help="trust this project's code-executing resources (mcp.json/"
-                        "plugins) for THIS SESSION only; persist with /trust")
-    p.add_argument("--no-tui", action="store_true",
-                   help="force the readline REPL instead of the full-screen TUI")
-    p.add_argument("--no-checkpoint", action="store_true",
-                   help="disable per-turn git checkpoints for this run")
-    p.add_argument("--provider", metavar="NAME",
-                   help="active provider (from providers.json; default: the one "
-                        "marked default, else 'env')", dest="provider")
-    p.add_argument("-m", "--model", metavar="NAME",
-                   help="model name (overrides HARNESS_MODEL)")
-    p.add_argument("--base-url", metavar="URL",
-                   help="API base URL (overrides HARNESS_BASE_URL)")
-    p.add_argument("--api-key", metavar="KEY",
-                   help="API key (overrides HARNESS_API_KEY)")
-    p.add_argument("--effort", choices=REASONING_EFFORT_LEVELS,
-                   help="thinking effort level (overrides INDIECODE_EFFORT)")
-    p.add_argument("--codemode", choices=("on", "only", "off"),
-                   help="codemode exposure: on (default), only, or off")
-    p.add_argument("--serve", action="store_true",
-                   help="start the headless agent server (see server.py)")
-    p.add_argument("--worker", action="store_true",
-                   help=argparse.SUPPRESS)
-    p.add_argument("--port", type=int, default=8080,
-                   help="server port (with --serve; default: 8080)")
-    p.add_argument("--host", default="127.0.0.1",
-                   help="server bind host (with --serve; default: 127.0.0.1)")
-    p.add_argument("--api-key-file", metavar="PATH",
-                   help="file containing API keys for --serve (one per line)")
-    p.add_argument("--version", action="version",
-                   version=f"indiecode {__version__} (indiecode.ai)")
-    return p
-
 def _run_worker_mode() -> int:
     """Internal server-worker entry point (ic --worker).
 
@@ -1880,20 +1877,102 @@ def _run_worker_mode() -> int:
         except KeyboardInterrupt:
             print(json.dumps({"type": "aborted"}), flush=True)
             return 130
-        print(json.dumps({"type": "done", "result": result}), flush=True)
+        if getattr(session, "blocked", False):
+            _emit({"type": "error", "reason": "blocked", "error": result})
+            return 3
+        _emit({"type": "done", "result": result})
         return 0
+    except operations.VerificationError as e:
+        _emit({"type": "error", "reason": "verification_failed", "error": str(e)})
+        return 4
+    except workflows.BudgetError as e:
+        _emit({"type": "error", "reason": "budget", "error": str(e)})
+        return 7
+    except RoundLimitError as e:
+        _emit({"type": "error", "reason": "max_rounds", "error": str(e)})
+        return 6
     except Exception as e:
-        print(json.dumps({"type": "error", "error": f"{type(e).__name__}: {e}"}), flush=True)
+        _emit({"type": "error", "error": f"{type(e).__name__}: {e}"})
         return 1
     finally:
         if session is not None:
             session.close()
 
 
+def _failure(message, code=1, reason="failed"):
+    if STATE.JSON_MODE:
+        _emit({"type": "error", "reason": reason, "error": str(message)})
+    else:
+        print(_redact(message), file=sys.stderr)
+    raise SystemExit(code)
+
+
+def _one_shot(args, prompt, session, *, literal=False):
+    try:
+        user = {"role": "user", "content": prompt if literal else make_user_message(prompt)}
+        session.messages.append(user)
+        session.append({"type": "message", "message": user})
+        _emit({"type": "session", "session_id": _sessions._session_stem(session)})
+        if not STATE.JSON_MODE:
+            print("agent> ", end="", flush=True)
+        result = workflows.verified_turn(run_turn, args, session)
+        if getattr(session, "blocked", False):
+            _failure(result, 3, "blocked")
+        _emit({"type": "done", "result": result})
+    finally:
+        session.close()
+
+
 def main(argv=None):
-    args = build_arg_parser().parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if argv and argv[0] in workflows.COMMANDS:
+            raise SystemExit(workflows.dispatch(argv))
+        if argv and argv[0] == "change":
+            from .change import change_cli
+            raise SystemExit(change_cli(argv[1:]))
+        if argv and argv[0] in ("doctor", "inspect", "verify"):
+            raise SystemExit(operations.local_cli(argv))
+        _main(argv)
+    except KeyboardInterrupt:
+        if STATE.JSON_MODE:
+            _emit({"type": "aborted"})
+        else:
+            print("\n[interrupted]", file=sys.stderr)
+        raise SystemExit(130)
+    except workflows.BudgetError as exc:
+        _failure(exc, 7, "budget")
+    except operations.VerificationError as exc:
+        _failure(exc, 4, "verification_failed")
+    except RoundLimitError as exc:
+        _failure(exc, 6, "max_rounds")
+    except PermissionError as exc:
+        _failure(exc, 3, "denied")
+    except Exception as exc:
+        _failure(f"{type(exc).__name__}: {exc}")
+
+
+def _main(argv):
+    command = argv.pop(0) if argv and argv[0] in ("run", "plan", "review") else None
+    parser = build_arg_parser(command)
+    args = parser.parse_args(argv)
+    STATE.JSON_MODE = args.json or args.worker or args.rpc
+    validate_options(parser, command, args)
+    STATE.NO_EXTENSIONS = args.no_extensions or command == "review"
+    if STATE.CONFIG_ERRORS:
+        _failure(", ".join(STATE.CONFIG_ERRORS), 2, "configuration")
+    if _permissions.configuration_error():
+        _failure(_permissions.configuration_error(), 2, "configuration")
+    if args.cwd:
+        operations.set_cwd(args.cwd)
+    workflows.apply_profile(args, parser)
+    if args.trust and not STATE.NO_EXTENSIONS:
+        STATE.SESSION_CONFIG_HASH = _permissions.project_resource_hashes(STATE.CWD).get(".indiecode/config.json")
+    if args.max_rounds:
+        STATE.MAX_TOOL_ROUNDS = args.max_rounds
+    workflows.route(command, args)
     if args.model:
-        STATE.MODEL = args.model          # may be a plain id or '@provider:id'
+        _providers.select_model(args.model)
     if args.base_url:
         STATE.BASE_URL = args.base_url
     if args.api_key:
@@ -1905,10 +1984,17 @@ def main(argv=None):
     if args.codemode:
         STATE.CODEMODE = args.codemode
     if args.serve:
+        if (command or args.prompt or args.stdin or args.prompt_file or args.verify
+                or args.resume or args.plan or args.yolo or args.trust or args.worker):
+            parser.error("set the prompt, session and mode on individual server runs")
+        if args.no_checkpoint:
+            STATE.CHECKPOINTS_ENABLED = False
         from .server import serve
-        serve(host=args.host, port=args.port, api_key_file=args.api_key_file)
+        serve(host=args.host, port=args.port, api_key_file=args.api_key_file, sandbox_mode=args.sandbox,
+              access_file=args.access_file, audit_log=args.audit_log)
         return
     if args.worker:
+        STATE.WORKER_MODE = True
         STATE.JSON_MODE = True
         if args.no_checkpoint:
             STATE.CHECKPOINTS_ENABLED = False
@@ -1931,8 +2017,24 @@ def main(argv=None):
     elif args.yolo:
         STATE.MODE = "yolo"
         STATE.PERMISSIONS["mode"] = "yolo"
-    if args.resume and args.prompt:
-        build_arg_parser().error("--resume cannot be combined with a PROMPT")
+    if args.prompt and (args.stdin or args.prompt_file) and command != "review":
+        parser.error("choose a prompt argument, --stdin or --prompt-file")
+    prompt = " ".join(args.prompt)
+    if command == "review":
+        if args.prompt_file or (args.stdin and (args.staged or args.base is not None)):
+            parser.error("use one of --stdin, --staged or --base for the review patch")
+        prompt = operations.review_prompt(staged=args.staged, base=args.base, focus=prompt,
+                                          patch=sys.stdin.read(262145) if args.stdin else None)
+    elif args.prompt_file:
+        prompt = args.prompt_file.read_text(encoding="utf-8")
+    elif args.stdin or (not args.rpc and not prompt and (args.json or command) and not sys.stdin.isatty()):
+        prompt = sys.stdin.read()
+        args.stdin = True
+    if not args.rpc and not prompt.strip() and (command or args.json or args.stdin or args.prompt_file or args.verify is not None or args.prompt):
+        _failure("a non-empty prompt is required", 2, "invalid_prompt")
+    if command == "run" and args.background:
+        from .jobs import submit
+        return submit(args, prompt)
     if args.trust:
         # session-scoped: nothing is written to trust.json; /trust persists it
         STATE.SESSION_TRUST = True
@@ -1943,40 +2045,19 @@ def main(argv=None):
         _sessions.gc_state(STATE.AUTO_GC_DAYS)  # caps read from INDIECODE_GC_MAX_* inside gc_state
     tui_ok = (HAS_TUI and not args.no_tui and not STATE.JSON_MODE
               and sys.stdin.isatty() and sys.stdout.isatty())
-    if args.prompt:  # one-shot
-        prompt = " ".join(args.prompt)
-        session = _sessions.Session()
-        user_content = make_user_message(prompt)
-        session.messages.append({"role": "user", "content": user_content})
-        session.append({"type": "message", "message": {"role": "user", "content": user_content}})
-        if not STATE.JSON_MODE:
-            print("agent> ", end="", flush=True)
-        try:
-            result = run_turn(session.messages, session)
-        except KeyboardInterrupt:
-            print("\n[interrupted]", file=sys.stderr)
-            result = ""
-        if STATE.JSON_MODE:
-            _emit({"type": "done", "result": result})
-        session.close()
-        return
+    session = None
     if args.resume:
-        try:
-            path = _sessions.find_session(args.resume)
-        except ValueError as e:
-            print(str(e), file=sys.stderr)
-            sys.exit(1)
+        path = _sessions.find_session(args.resume)
         if not path:
-            print("no sessions found", file=sys.stderr)
-            sys.exit(1)
-        try:
-            session = _sessions.Session(path=path, messages=_sessions.load_session(path))
-        except RuntimeError as e:
-            print(str(e), file=sys.stderr)
-            sys.exit(1)
+            _failure("no sessions found")
+        session = _sessions.Session(path=path, messages=_sessions.load_session(path))
         _log(f"resumed {path}")
-    else:
-        session = None
+    if args.rpc:
+        from .rpc import serve_stdio
+        return serve_stdio(session or _sessions.Session())
+    if prompt:
+        return _one_shot(args, prompt, session or _sessions.Session(),
+                         literal=command == "review" or args.stdin or bool(args.prompt_file))
     if tui_ok:
         tui_repl(session or _sessions.Session())
     else:

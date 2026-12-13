@@ -1,30 +1,25 @@
-# indiecode (`ic`) v7.1
+# indiecode (`ic`) v9.0
 
-An independent, zero-dependency coding-agent harness (**stdlib-only Python**) for any OpenAI-compatible `/v1/chat/completions` endpoint — [indiecode.ai](https://indiecode.ai).
+A Python coding agent for OpenAI-compatible Chat Completions and native Anthropic Messages. The CLI, terminal UI, SDK and server run on the Python standard library. Choose a local endpoint such as vLLM, llama.cpp, Ollama or LM Studio, or configure a cloud provider.
 
-Source lives in the stdlib-only `indiecode/` package and bundles via `python3 tools/bundle.py` into a standalone single-file executable zipapp (`harness.py`). Also installable via `pip install .` (`pyproject.toml`).
+[What's new in 9.0](CHANGELOG.md) · [Automation and RPC](docs/automation.md) · [Rewind](docs/rewind.md) · [Anthropic and caching](docs/anthropic.md) · [Server and Docker workers](docs/server.md)
 
-Bring your own local model (vLLM, llama.cpp, Ollama, LM Studio) or cloud provider (OpenAI, Anthropic OpenAI-compat, OpenRouter, Groq, DeepSeek, Mistral, Together, Fireworks, Cerebras) with zero vendor lock-in.
+## Before running an agent
 
----
-
-## Security & Safety Model (Read This First)
-
-`indiecode` is designed for **developer ergonomics and transparent guardrails — NOT OS-level sandboxing**:
-
-1. **Shell guards are speed-bumps, not containment**: Layer-0 regex/token checks in `edit` mode catch common footguns (`rm -rf /`, `git reset --hard`, `git push --force`, `curl | sh`, `sudo`, nested `sh -c`, system-dir writes) and prompt for confirmation. Shell syntax is inherently bypassable; **if you run untrusted prompts or untrusted repositories, run `ic` inside a container or VM.**
-2. **Plugins, project MCP servers, and hooks execute arbitrary code**: Project-level `.indiecode/mcp.json`, `.indiecode/plugins/*.py`, and `.indiecode/hooks.json` are **disabled by default** until you explicitly trust the directory (`--trust` for one session, `/trust` to persist). Skills (`SKILL.md`) are data-only, but untrusted project skills are labeled `UNTRUSTED project skill` (prompt-injection exposure).
-3. **Git checkpoints capture untracked non-ignored files**: Before each turn inside a git repo, `git add -A` snapshots modified, staged, and untracked non-ignored files to a private ref (`refs/indiecode/<session>/...`) using a scratch index. Keep credentials in `.gitignore`, or disable checkpoints with `--no-checkpoint` / `INDIECODE_CHECKPOINTS=0`.
-4. **API keys are stripped from `bash` subprocesses** by default (including all configured provider `api_key_env` variables); opt in to inheriting them with `INDIECODE_BASH_INHERIT_KEYS=1`.
-5. **Protected paths**: Writes/edits to `~/.indiecode` (or `~/.my-harness`), `~/.ssh`, `~/.aws`, `~/.gnupg`, shell rc files, and system directories require confirmation in `edit` mode. `@file` references inside project `AGENTS.md` are confined to the project directory.
-6. **Codemode is capability-gated, not an OS sandbox**: Scripts cannot import modules or access dunder internals; they reach the workspace only through `tools.*` calls, which enforce the same permissions, plan mode, hooks, file locks, and stale-file guards as normal tool calls. **Codemode scripts can call `bash` (and other tools)**, so "no direct filesystem access" means no *direct* file APIs — not containment. Treat codemode as a convenience for orchestration, not a security boundary.
+- **Local tools run with your OS permissions.** Edit mode asks before many destructive shell commands and writes to sensitive paths. Shell checks are best-effort. Use a separate VM or isolated container when the repository or prompts are untrusted. CodeMode uses the same tool permissions and can call the shell.
+- **Review extensions before granting trust.** Project plugins, MCP servers, shell hooks and automatic verification can run code. Use `--trust` for the current invocation or `/trust` to persist approval. Use `--no-extensions` to skip plugins, hooks, MCP and project verification. Project instructions and skills can still affect the model.
+- **Protect credentials and sessions.** Shell tools strip configured provider key variables by default. `INDIECODE_BASH_INHERIT_KEYS=1` opts in to sharing them. Commands can still access files and other environment variables available to your account.
+- **Keep secrets out of Git checkpoints.** Before edit and yolo turns, a scratch index snapshots the working tree including untracked, non-ignored files under `refs/indiecode/`. Use `--no-checkpoint` or `INDIECODE_CHECKPOINTS=0` to disable snapshots. Plan mode skips them.
+- **Choose an isolation policy.** Host servers default to per-run Docker containers and fail closed if Docker is unavailable. The default model relay reaches local or remote providers without granting general network access. For trusted workloads, `ic --serve --sandbox process` explicitly shares the server account and filesystem. See [worker configuration](docs/server.md#docker-workers-on-a-linux-host).
 
 ---
 
 ## Quick Start
 
+Use Python 3.10 or newer. Run `python3 -m pip install .` in a virtual environment, or use `./ic` from this checkout. The executable `./harness.py` works on its own. Start with `ic doctor` to check your configuration offline. For model-backed commands, set `INDIECODE_BASE_URL` and `INDIECODE_MODEL` to match your endpoint.
+
 ```bash
-ic                                      # full-screen TUI (readline REPL if piped)
+ic                                      # full-screen TUI, or readline fallback
 ic "fix the failing tests"              # one-shot
 ic --resume                             # resume latest session
 ic --json "summarize this repo"         # JSONL event stream
@@ -32,10 +27,90 @@ ic --plan                               # read-only plan mode
 ic --effort high                        # set reasoning_effort (none|low|medium|high)
 ic --codemode only                      # expose ONLY codemode (saves schema tokens with large MCPs)
 ic --provider openai -m gpt-4o          # select a configured provider
-ic --serve --host 127.0.0.1 --port 8080 # headless REST/SSE agent server (isolated worker processes)
+docker build -t indiecode:9.0 .         # prepare the worker image on the server host
+ic --serve --host 127.0.0.1 --port 8080 # headless REST/SSE agent server
 ic -m @openrouter:anthropic/claude-sonnet-4 --base-url URL
 ic --help                               # all CLI flags
 ```
+
+---
+
+## Everyday workflows
+
+### Choose a workflow
+
+| Goal | Start here | Guide |
+|---|---|---|
+| Run an unattended review | `ic run --background --plan "Review the migration"`, then `ic jobs` | [Durable jobs](docs/jobs.md) |
+| Inspect dependencies and tests | `ic repo tests src/app.py` | [Index, LSP and interactive Git](docs/developer.md) |
+| Coordinate changes in isolated Git worktrees | `ic team --plan "Design the new endpoint"` | [Team workflows](docs/team.md) |
+| Investigate a host or service | `ic ops health` or `ic ops service nginx` | [Linux operations](docs/ops.md) |
+| Inspect deployments and pipelines | `ic infra --help` | [Infrastructure diagnostics](docs/ops.md#infrastructure-diagnostics) |
+| Manage workspace restrictions | `ic policy show` | [Profiles, grants, signatures and auditing](docs/policy.md) |
+| Evaluate a model or retrieve notes | `ic models health`, `ic eval regression --list`, `ic knowledge list` | [Models and knowledge](docs/insights.md) |
+| Work interactively | `/palette`, `/files`, `/branch`, `/context`, `/status` | [Terminal and editor clients](docs/ui.md) |
+
+### Local diagnostics and checks
+
+These commands work without a running model. They skip plugins, hooks and MCP servers.
+
+```sh
+ic doctor --json
+ic inspect system
+ic inspect memory --json
+ic inspect disk --cwd /var
+ic inspect services
+ic verify --command 'python3 tests/run_all.py' --timeout 300
+ic change --help
+```
+
+- `doctor` checks executables, state permissions, configuration and the selected model name. It does not contact the provider or run credential commands. Warnings alone return success.
+- `inspect` defaults to system, memory and disk counters. Linux memory figures come from `/proc/meminfo` and can reflect the host inside a container. Disk figures cover the filesystem containing the workspace. Only `inspect services` invokes `systemctl`. It reports a count and up to 100 failed service names. A successful query can report failed services.
+- `verify` runs your explicit shell command in the workspace under the usual shell permission rules. Use it only with commands you trust. Bash is preferred, with a POSIX shell fallback. Noninteractive runs decline requests that need confirmation.
+
+Use [`ic change`](docs/automation.md#interactive-operator-changes) to preview an administrator change with a check and a rollback command. Execution requires explicit approval in a terminal.
+
+### Code review and automation
+
+```sh
+ic review --staged "Look for migration risks"
+ic review --base origin/main --json
+git diff -- src/ | ic review --stdin
+ic plan --no-extensions --cwd ./work "Explain the deployment"
+ic run --prompt-file request.txt --max-rounds 12 --json
+ic run --verify 'python3 tests/run_all.py' --verify-timeout 300 "Fix the failing test"
+printf 'Explain the failure.\nSuggest a regression test.\n' | ic --json
+ic run --resume SESSION_ID "Continue with the proposed fix"
+```
+
+`ic review` sends the unstaged Git diff by default. Use `--staged` for the index, `--base REF` for the working tree compared with a commit, or `--stdin` for a supplied patch. Git diffs omit untracked files. Empty patches and patches over 256 KiB are rejected. Review uses plan mode and disables plugins, hooks and MCP servers. Other plan runs can still load extensions unless you pass `--no-extensions`. Project instructions and read tools can provide additional context to the model.
+
+Piped `ic --json` reads one multiline request. Use `--stdin` to request this explicitly. Prompts from stdin and `--prompt-file`, and all review patches, treat `@file` as literal text. A foreground positional prompt supports attachments including `@"path with spaces.txt"`. Background jobs use literal prompts. `--cwd` sets the workspace. Prompt file paths are relative to the invoking directory.
+
+Agent runs with `--json` emit one JSON object per line. Save `session_id` from the `session` event to resume later. Match `tool_call` and `tool_result` by `tool_call_id`. A successful turn ends with `done` after any requested verification passes. A successful review means the review ran, even when the model reported findings. Diagnostics from `doctor --json` and `inspect --json` are single objects.
+
+| Exit | Meaning for one-shot runs |
+|---|---|
+| 0 | Completed, including any required check |
+| 1 | Runtime, input file, provider or diagnostic failure |
+| 2 | Invalid usage, startup configuration or missing prompt |
+| 3 | Blocked prompt or permission denied for verification |
+| 4 | Verification failed or timed out |
+| 6 | Tool round limit reached |
+| 7 | Usage or cost budget exhausted, or metering unavailable |
+| 130 | Interrupted |
+
+For continuous use, configure [automatic verification](docs/automation.md#required-project-checks) with `verify_cmd` in a trusted `.indiecode/config.json`. For editor integrations, `ic --rpc` keeps a session open for JSONL prompts, steering, status, abort and streamed results. See the [protocol examples](docs/automation.md#bidirectional-jsonl).
+
+### State, recovery and deployment
+
+File writes and edits stage replacements in the target directory and check for stale content. The directory must be writable. Replacing one name of a hard-linked file leaves the other names pointing at the old content. Checkpoints cover the working tree and leave the Git index and branch unchanged. Review `/changes` before committing. Normal rewind keeps files created later. Hard rewind can delete them after confirmation and requires a safety checkpoint.
+
+Session journals, spool files, model inputs and command output can contain sensitive data. New state directories and private files default to modes `0700` and `0600`. Keep the state directory private, including existing files. Only enter provider keys through the credential prompt or provider configuration.
+
+Use [`/rewind --full N`](docs/rewind.md) to restore the working tree and conversation to a paired checkpoint. The confirmation saves a resumable backup of the conversation.
+
+See the [server and deployment guide](docs/server.md) for the SDK, authentication, Docker Compose, Kubernetes, metrics and shutdown behavior. **Non-loopback binds require a server key file**. Use separate server and provider credentials. Docker workers support Git checkpoint diffs, file rewind and [reviewed extensions](docs/docker-extensions.md). The Compose and Kubernetes examples run subprocesses inside the service container. Give server access only to trusted operators.
 
 ---
 
@@ -79,7 +154,7 @@ return hits[:20]
 ```
 
 - **Globals**: `tools.<name>(**kwargs)` (e.g. `tools.search(pattern="TODO", format="json")`), `tools.try_call(name, **kwargs)`, `parallel([(name, args), ...])`, `text(val)` / top-level `return val`, `log(...)` / `console.log(...)`, `store(k, v)` / `load(k)`, `ALL_TOOLS`, `search_tools(query)`, `describe_tool(name)`, `json`, `re`, `math`, `difflib`.
-- **Safety**: no `import`, no dunder access, no direct filesystem/network access; all tool calls go through the normal permission/hook pipeline. Scripts time out (default 120s), and at most 2 scripts run concurrently.
+- **Safety**: no `import`, no dunder access, no direct filesystem/network access; all tool calls go through the normal permission/hook pipeline. Scripts have a cooperative deadline (default 120 seconds), a limit of 256 nested tool calls and a concurrency limit of two scripts. A blocking operation may outlast the deadline.
 - **Store**: small JSON values persist across `codemode` calls and across `--resume` (committed only on script success).
 - **Modes**: `/codemode on` (default, alongside regular tools), `/codemode only` (expose only codemode—saves schema tokens with large MCP toolsets), `/codemode off`.
 
@@ -153,7 +228,7 @@ Avoid storing plaintext API keys on disk — prefer `api_key_env` or `api_key_co
 
 ### Project Trust (`/trust`)
 
-`/trust` records SHA-256 hashes of `.indiecode/{mcp.json,hooks.json,plugins/*.py}` so any later edit to code-executing project files invalidates trust until re-approved. Use `/trust ttl <days>` for time-bounded grants, `/trust revoke` to untrust the current repo, and `/trust prune` to remove expired or nonexistent entries.
+`/trust` records SHA-256 hashes of `.indiecode/{mcp.json,hooks.json,config.json,plugins/*.py}` so any later edit to code-executing project files invalidates trust until re-approved. Use `/trust ttl <days>` for time-bounded grants, `/trust revoke` to untrust the current repo, and `/trust prune` to remove expired or nonexistent entries.
 
 ---
 
@@ -164,6 +239,22 @@ python3 tests/run_all.py          # full offline suite (core + TUI + integration
 python3 tests/test_core.py        # core unit/regression tests
 python3 tests/test_tui.py         # TUI unit/regression tests
 python3 tests/test_integration.py # HTTP/SSE/MCP/multimodal integration tests
-python3 tests/test_server.py      # headless server + SDK + worker isolation tests
-python3 tools/bundle.py --check   # rebuild standalone harness.py zipapp and verify
+python3 tests/test_server.py      # headless server, SDK and worker lifecycle
+python3 tests/test_v8.py          # RPC, automatic verification and operator approvals
+python3 tools/bundle.py           # rebuild harness.py after changing the package
+python3 tools/bundle.py --check   # check for drift and run both entrypoints without rewriting
 ```
+
+Run the optional container tests on a Linux Docker host with cgroup v2. The Kubernetes smoke test uses a disposable namespace on a local kind cluster, a scripted model Service, a generated test key, both PVCs, authenticated server requests and a review Job. Pass an existing local test cluster name.
+
+```sh
+docker build -t indiecode:9.0 .
+for suite in test_sandbox test_provider_relay test_docker_git test_docker_extensions; do
+  TEST_DOCKER_IMAGE=indiecode:9.0 python3 "tests/$suite.py" || break
+done
+tests/k8s_smoke.sh my-test-cluster
+```
+
+The [hosted Anthropic smoke test](docs/anthropic.md#hosted-smoke-check) requires an API key and may incur charges. It runs only when invoked explicitly.
+
+For local release packaging, install the development tool `build`, then run `python3 tools/release.py`. The script checks bundle freshness, builds a wheel from the source distribution, compares its Python sources with the checkout and writes the wheel, source archive, executable zipapp, CycloneDX wheel inventory and SHA-256 checksums to `dist/`. This command does not publish anything.

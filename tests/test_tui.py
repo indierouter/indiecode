@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-import time
 """Fast, dependency-free regression tests for the my-harness TUI layer.
 
 Run:  python3 tests/test_tui.py
 (No model server or TTY required — exercises the frame buffer, event
 processing, input handling, and command dispatch in isolation.)
 """
+import json
+import os
+import subprocess
 import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import indiecode as h
@@ -64,6 +69,52 @@ def test_event_processing():
     tui.event_queue.put(("idle", None))
     tui.drain_events()
     assert tui.status["working"] is False
+
+
+def test_parallel_tool_output_and_status_use_call_id():
+    tui = h.TuiController(MockSession())
+    for prefix, agent in (("", ()), ("subagent_", ("worker",))):
+        call_event = "tool_call" if not agent else "subagent_tool"
+        tui._process_event((call_event, *agent, "bash", "first command", "call-1"))
+        tui._process_event((call_event, *agent, "bash", "second command", "call-2"))
+        tui._process_event((prefix + "tool_output", *agent, "call-1", "\x1b[31mfirst\x1b[0m"))
+        tui._process_event((prefix + "tool_result", *agent, "bash", "ignored", "unknown", False))
+        view = tui.views[agent[0]] if agent else tui.transcript
+        first, second = view[-2:]
+        assert first["stream"] == "first" and second["stream"] == ""
+        assert not first["done"] and not second["done"]
+        tui._process_event((prefix + "tool_result", *agent, "bash", "[exit 1]", "call-1", False))
+        tui._process_event((prefix + "tool_result", *agent, "bash", "ERROR: literal output", "call-2", True))
+        assert first["result"] == "[exit 1]" and first["ok"] is False
+        assert second["result"] == "ERROR: literal output" and second["ok"] is True
+        assert "✗" in tui._block_lines(first, 60)[0][0][0]
+        assert "✓" in tui._block_lines(second, 60)[0][0][0]
+
+
+def test_hard_rewind_waits_for_confirmation_without_blocking_input():
+    session = MockSession()
+    refs = ["refs/checkpoints/example/1", "refs/checkpoints/example/2"]
+    tui = h.TuiController(session)
+    with (patch.object(h.STATE, "TUI", tui), patch.object(h.STATE, "JSON_MODE", False),
+          patch.object(sys.stdin, "isatty", return_value=True),
+          patch.object(h.sessions, "ckpt_refs", return_value=refs),
+          patch.object(h.sessions, "git_rewind", return_value="rewound") as rewind):
+        for confirmation in (("ctrl", "c"), ("char", "y")):
+            tui._run_command("/rewind 1 hard")
+            assert tui.status["working"]
+            event = tui.event_queue.get(timeout=2)
+            assert event[0] == "confirm"
+            tui._process_event(event)
+            rewind.assert_not_called()
+            tui.handle_key(confirmation)
+            tui._process_event(tui.event_queue.get(timeout=2))
+            idle = tui.event_queue.get(timeout=2)
+            assert idle[0] == "idle"
+            tui._process_event(idle)
+            assert not tui.status["working"] and tui.confirm_prompt is None
+        rewind.assert_called_once_with(refs[0], hard=True)
+        assert any(b.get("text") == "hard rewind cancelled" for b in tui.transcript)
+        assert tui.transcript[-1]["text"] == "rewound"
 
 
 def test_block_lines():
@@ -893,6 +944,109 @@ def test_tui_history_navigation_and_persistence():
             assert tui2.history[-2:] == ["first prompt", "second prompt"]
     finally:
         h.STATE.HARNESS_HOME = old_home
+
+
+def test_provider_credentials_are_hidden_and_omitted_from_tui_history():
+    with tempfile.TemporaryDirectory() as directory, patch.object(h.STATE, "HARNESS_HOME", Path(directory)):
+        history = Path(directory) / "history"
+        history.write_text("previous prompt\n /providers key tester previous-key\n"
+                           "/providers\tadd tester https://example.test previous-add-key\n")
+        history.chmod(0o644)
+        with patch.object(h.commands, "cmd_providers", return_value="provider updated") as update:
+            tui = h.TuiController(MockSession())
+            assert tui.history == ["previous prompt"]
+            for command in ("/providers\tkey tester secret-key",
+                            "/providers\nadd tester https://example.test secret-add-key"):
+                tui.input_buffer = command
+                tui.input_cursor = len(command)
+                frame = h.Frame(100, 4)
+                tui._render_input(frame, 0, 0, 100, 3)
+                rendered = frame.render()
+                assert "secret" not in rendered and "*" in rendered
+                assert tui.menu_items() == []
+                tui.handle_key(("enter",))
+            assert update.call_count == 2
+            assert update.call_args.args[0] == "add tester https://example.test secret-add-key"
+            assert tui.history == ["previous prompt"]
+            assert history.read_text() == "previous prompt\n"
+            assert history.stat().st_mode & 0o777 == 0o600
+
+
+def test_readline_history_scrubs_inline_provider_keys():
+    with tempfile.TemporaryDirectory() as directory:
+        history = Path(directory) / "history"
+        history.write_text("saved prompt\n/providers key tester old-key\n"
+                           "/providers add tester https://example.test old-add-key\n")
+        history.chmod(0o644)
+        result = subprocess.run([sys.executable, "-c", """
+from unittest.mock import patch
+from indiecode import commands
+try:
+    import readline
+except ImportError:
+    raise SystemExit(77)
+
+class Session:
+    messages = []
+
+    def close(self):
+        pass
+
+inputs = iter(['/providers\\tkey tester new-key',
+               '/providers add tester https://example.test new-add-key', '/quit'])
+with patch('builtins.input', side_effect=inputs), patch.object(commands, 'cmd_providers'):
+    commands.repl(Session())
+items = [readline.get_history_item(i + 1) for i in range(readline.get_current_history_length())]
+assert items == ['saved prompt', '/quit'], items
+"""], cwd=Path(__file__).resolve().parent.parent,
+            env=dict(os.environ, HOME=directory, INDIECODE_HOME=directory),
+            capture_output=True, text=True, timeout=5)
+        if result.returncode != 77:  # readline is optional
+            assert result.returncode == 0, result.stderr
+            saved = history.read_text()
+            assert "/quit" in saved and "key" not in saved
+            assert history.stat().st_mode & 0o777 == 0o600
+
+
+def test_trust_revoke_removes_project_integrations_from_running_session():
+    session = MockSession()
+    session.trusted = True
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        project = root / "project"
+        home = root / "home"
+        plugins = project / ".indiecode" / "plugins"
+        plugins.mkdir(parents=True)
+        (plugins / "example.py").write_text(
+            "def register(r):\n    r.add_tool('project_tool', 'Project tool', "
+            "{'type':'object'}, lambda: 'ok')\n")
+        (plugins.parent / "hooks.json").write_text('{"on_turn_start": ["echo starting"]}')
+        mcp_path = Path(__file__).resolve().parent.parent / "examples" / "test_mcp_server.py"
+        (plugins.parent / "mcp.json").write_text(json.dumps({
+            "mcpServers": {"project": {"command": sys.executable, "args": [str(mcp_path)]}}
+        }))
+        with patch.multiple(
+            h.STATE, CWD=project, HARNESS_HOME=home, TRUST_FILE=home / "trust.json",
+            TRUST_STORE={}, SESSION_TRUST=True, TUI=None, CAPABILITIES=None,
+            ALL_CAPABILITIES=[], TOOLS={}, TOOL_SCHEMAS=[], SYSTEM_PROMPT="",
+            MCP_CONNECTIONS=[], _registry=h.PluginRegistry(),
+        ):
+            h.set_trusted(project, True)
+            try:
+                h.install_capabilities(h.build_capabilities())
+                assert "project_tool" in h.TOOLS and h.CAPABILITIES.plugins.hooks_turn_start
+                assert "mcp__project__add" in h.TOOLS
+                mcp_server = h.MCP_CONNECTIONS[0][0]
+                assert mcp_server.proc is not None
+                tui = h.TuiController(session)
+                tui._run_command("/trust revoke")
+                assert not session.trusted and not h.is_trusted(project)
+                assert json.loads(h.TRUST_FILE.read_text()) == {}
+                assert "project_tool" not in h.TOOLS and "mcp__project__add" not in h.TOOLS
+                assert not h.CAPABILITIES.plugins.hooks_turn_start and mcp_server.proc is None
+                assert "revoked trust" in tui.transcript[-1]["text"]
+            finally:
+                h.CAPABILITIES.stop_mcp()
 
 
 def test_copy_command_extracts_reply_and_code_block():

@@ -1,8 +1,11 @@
-fix-tests:
-  image: python:3.12
+offline:
+  image: python:${PYTHON_VERSION}
+  parallel:
+    matrix:
+      - PYTHON_VERSION: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+  timeout: 15m
   script:
-    - python3 harness.py --yolo --json "Fix the failing tests"
-  variables:
-    INDIECODE_BASE_URL: https://api.openai.com/v1
-    INDIECODE_API_KEY: $OPENAI_API_KEY
-    INDIECODE_MODEL: gpt-4o
+    - python tools/bundle.py --check
+    - python tests/run_all.py
+    - python -m pip install .
+    - cd /tmp && ic --version && indiecode-server --help && indiecode-sdk --help

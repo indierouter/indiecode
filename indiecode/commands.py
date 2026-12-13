@@ -2,9 +2,14 @@
 import base64
 import json
 import os
+import queue
 import re
+import sqlite3
+import stat
 import sys
+import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from . import core as _core
 from . import mcp as _mcp
@@ -18,10 +23,12 @@ from .state import (
     REASONING_EFFORT_LEVELS,
     STATE,
     __version__,
+    _redact,
     dim,
     green,
 )
 from .tui import rendering as _rendering
+from .tools.common import write_private_text
 
 # ---------------------------------------------------------------- REPL
 
@@ -29,8 +36,16 @@ from .tui import rendering as _rendering
 # Single source of truth for the REPL completer and the TUI dropdown menu.
 COMMAND_SPECS = {
     "/new":     ("start a fresh session", {}),
+    "/branch":  ("fork the current conversation into a new session", {}),
     "/compact": ("summarize old context to free tokens", {}),
     "/about":   ("show model, session and tool info", {}),
+    "/status":  ("show workspace, usage and durable jobs", {}),
+    "/context": ("inspect the context estimate and provider usage", {}),
+    "/palette": ("find a slash command (TUI: Ctrl-K)", {}),
+    "/files":   ("find workspace files to attach (TUI: Ctrl-F)", {}),
+    "/history": ("search prompt history (TUI: Ctrl-R)", {}),
+    "/bandwidth": ("set TUI refresh rate for slow terminals", {"low": "reduce live redraws", "normal": "restore live redraws"}),
+    "/shell":   ("run a command with the normal shell permissions", {}),
     "/models":  ("list/pick models across providers / switch model", {
         "pick": "open interactive searchable model picker (or Ctrl-P)",
         "refresh": "refetch every configured provider's model list"}),
@@ -87,11 +102,13 @@ COMMAND_SPECS = {
         "providers": "reload providers and pricing",
         "theme": "reload theme.json colors"}),
     "/sessions": ("list/search/export/switch sessions; gc removes old state", {
+        "pick": "open the searchable session picker",
         "gc": "remove sessions and spool files older than 30 days",
         "search": "search session contents: search TEXT",
         "export": "export current session: export PATH"}),
     "/rewind":  ("restore working-tree files from a turn checkpoint (git)", {
         "list": "list this session's checkpoints",
+        "--full": "restore files and conversation before a turn: --full [N]",
         "hard": "also delete post-checkpoint files (confirmed; safety snapshot required)"}),
     "/changes": ("show what the session changed so far (git diff/status)", {}),
     "/copy":    ("copy last reply or fenced code block via OSC 52 clipboard", {
@@ -377,6 +394,44 @@ def _make_completer():
         return options[state] if state < len(options) else None
     return completer
 
+_PROVIDER_KEY_ARG = re.compile(r"^\s*/providers\s+(?:key\s+\S+|add\s+\S+\s+\S+)\s+(\S)")
+
+
+def _provider_key_start(line: str) -> int | None:
+    match = _PROVIDER_KEY_ARG.match(line)
+    return match.start(1) if match else None
+
+
+def _replace_history(path: Path, write):
+    fd, tmp = tempfile.mkstemp(prefix=".history-", dir=path.parent)
+    os.close(fd)
+    target = Path(tmp)
+    try:
+        write(target)
+        target.replace(path)
+    finally:
+        target.unlink(missing_ok=True)
+
+
+def _read_history_lines(path: Path) -> list[str]:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", errors="replace") as history:
+        os.fchmod(history.fileno(), 0o600)
+        lines = history.readlines()
+    # Older libedit writes an escaped format. Convert it before checking for
+    # credentials so both the TUI and GNU readline see the same plain text.
+    legacy = bool(lines and lines[0].rstrip() == "_HiStOrY_V2_")
+    if legacy:
+        def unescape(line):
+            raw = re.sub(rb"\\([0-3][0-7]{2})", lambda m: bytes([int(m[1], 8)]), line.encode())
+            return raw.decode("utf-8", errors="replace")
+        lines = [unescape(line) for line in lines[1:]]
+    retained = [line for line in lines if not _skip_history(line)]
+    if legacy or len(retained) != len(lines):
+        _replace_history(path, lambda tmp: tmp.write_text("".join(retained)))
+    return retained
+
+
 def setup_readline():
     """Enable line editing (fixes backspace/^H), arrow-key history, and tab
     completion. Stdlib only; degrades gracefully if readline is unavailable."""
@@ -386,27 +441,27 @@ def setup_readline():
     except ImportError:
         return
     hist = STATE.HARNESS_HOME / "history"
-    hist.parent.mkdir(parents=True, exist_ok=True)
     try:
-        readline.read_history_file(hist)
-    except (OSError, FileNotFoundError):
+        for line in _read_history_lines(hist)[-1000:]:
+            if line.strip():
+                readline.add_history(line.rstrip("\n"))
+    except OSError:
         pass
+    readline.set_auto_history(False)
     readline.set_history_length(1000)
     def _save():
         try:
-            readline.write_history_file(hist)
-            os.chmod(hist, 0o600)
-            # Scrub legacy inline provider keys as well as removing new ones.
-            text = hist.read_text(errors="replace")
-            text = re.sub(r"(?m)^(/providers key \S+ )\S+$",
-                          r"\1[redacted]", text)
-            hist.write_text(text)
-            os.chmod(hist, 0o600)
+            count = readline.get_current_history_length()
+            items = (readline.get_history_item(i) for i in range(max(1, count - 999), count + 1))
+            write_private_text(hist, "".join(item + "\n" for item in items
+                                             if item and not _skip_history(item)))
         except OSError:
             pass
     atexit.register(_save)
     readline.set_completer(_make_completer())
-    readline.parse_and_bind("tab: complete")
+    libedit = "libedit" in (readline.__doc__ or "") or getattr(readline, "backend", "") == "editline"
+    readline.parse_and_bind("bind ^I rl_complete" if libedit else "tab: complete")
+    return readline
 
 def _status_prompt(session) -> str:
     """Dynamic REPL prompt: permission mode + context usage at a glance."""
@@ -434,6 +489,12 @@ def banner() -> str:
 
 def cmd_init() -> str:
     """qwen-code-style /init: analyze the repo and generate AGENTS.md."""
+    target = STATE.CWD / "AGENTS.md"
+    decision, reason = _permissions.check_permission("write", {"path": str(target)})
+    if decision != "allow":
+        return "ERROR: " + reason
+    if target.exists() or target.is_symlink():
+        return f"AGENTS.md already exists at {target}, skipping"
     listing = []
     for p in sorted(STATE.CWD.rglob("*")):
         if any(part in {".git", "node_modules", "__pycache__", ".venv"} for part in p.parts):
@@ -453,10 +514,11 @@ def cmd_init() -> str:
               "ONLY the markdown file content, no preamble.\n\n"
               "Files:\n" + "\n".join(listing[:400]))
     content, _, _ = _providers.chat([{"role": "user", "content": prompt}], tools=None, stream=False)
-    target = STATE.CWD / "AGENTS.md"
-    if target.exists():
-        return f"AGENTS.md already exists at {target}; not overwriting"
-    target.write_text((content or "").strip() + "\n", errors="replace")
+    decision, reason = _permissions.check_permission("write", {"path": str(target)})
+    if decision != "allow":
+        return "ERROR: " + reason
+    with target.open("x", encoding="utf-8") as output:
+        output.write((content or "").strip() + "\n")
     return f"wrote {target}"
 
 
@@ -481,31 +543,156 @@ def _about_info(session) -> str:
                        "memory": str(STATE.MEMORY_FILE),
                        "instructions": [str(p) for _, p, _ in _core.load_instruction_files()]}, indent=1)
 
-def cmd_rewind(arg: str, session) -> str:
-    """/rewind [list|N] [hard] — restore a checkpoint; hard deletes extras."""
+
+def context_report(session):
+    totals = {}
+    for message in tuple(session.messages):
+        role = str(message.get("role", "unknown"))
+        count, tokens = totals.get(role, (0, 0))
+        totals[role] = (count + 1, tokens + _core._estimate_message_tokens(message))
+    estimate = sum(tokens for _, tokens in totals.values())
+    budget = f"{STATE.CONTEXT_TOKENS:,}" if STATE.CONTEXT_TOKENS else "provider default"
+    usage = session.usage.snapshot()
+    cost = usage.get("cost_usd")
+    rows = [f"Context ~{estimate:,} tokens / {budget}"]
+    for role, (count, tokens) in sorted(totals.items()):
+        share = round(16 * tokens / max(1, estimate))
+        bar = "█" * share + "░" * (16 - share)
+        rows.append(f"  {role:<10} {bar} {count:>3} messages    ~{tokens:,} tokens")
+    rows += [f"Session provider usage · {usage['requests']:,} requests",
+             f"  {usage['prompt_tokens']:,} input · {usage['completion_tokens']:,} output tokens",
+             f"  {usage['cache_read_input_tokens']:,} cache read · {usage['cache_creation_input_tokens']:,} cache write tokens",
+             f"  Estimated cost ${cost:.6f}" if cost is not None else "  Estimated cost unavailable"]
+    return rows
+
+
+def status_report(session):
+    rows = [str(STATE.CWD), f"Session {session.path.stem}",
+            f"Model {STATE.MODEL} · {STATE.PERMISSIONS.get('mode', STATE.MODE)} mode"]
+    rows += context_report(session)
+    rows.append("Durable jobs in this workspace")
+    path = STATE.HARNESS_HOME.resolve() / "jobs" / "queue.sqlite"
+    if not path.is_file() or path.is_symlink():
+        return rows + ["  No jobs"]
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+            jobs = db.execute("SELECT id,status,attempt FROM jobs WHERE cwd=? ORDER BY id DESC LIMIT 20",
+                              (str(STATE.CWD.resolve()),)).fetchall()
+    except (OSError, sqlite3.Error):
+        return rows + ["  Job queue unavailable"]
+    return rows + ([f"  #{job}  {status}  ·  attempt {attempt}" for job, status, attempt in jobs]
+                   or ["  No jobs"])
+
+
+def _branch_session(session):
+    session.sync()
+    branch = _sessions.Session()
+    try:
+        branch.append({"type": "branch", "parent_session": session.path.stem})
+        for message in tuple(session.messages)[1:]:
+            branch.append({"type": "message", "message": message})
+        branch.sync()
+        branch.messages[:] = _sessions.load_session(branch.path)
+    except BaseException:
+        branch.close()
+        branch.path.unlink(missing_ok=True)
+        raise
+    return branch
+
+
+def _switch_session(ref, current):
+    path = _sessions.find_session(ref)
+    if path is None:
+        raise ValueError("no saved sessions")
+    if path == current.path:
+        return current
+    resumed = _sessions.Session(path=path, messages=[])
+    try:
+        resumed.messages[:] = _sessions.load_session(path)
+    except BaseException:
+        resumed.close()
+        raise
+    return resumed
+
+
+def run_shell(command, *, abort_event=None, event_queue=None, call_id=None):
+    output = event_queue if event_queue is not None else queue.Queue()
+    result = _core._execute_one_tool_result("bash", json.dumps({"command": command}), abort_evt=abort_event,
+                                            event_queue=output, tool_call_id=call_id)
+    result.text = _core.workflows.filter_output(result.text)
+    return result
+
+
+def _skip_history(text):
+    return _provider_key_start(text) is not None or bool(re.match(r"^\s*/shell(?:\s|$)", text))
+
+
+def cmd_rewind(arg: str, session, *, on_rewound=None) -> str:
+    """Restore working-tree files and, with --full, the prior conversation."""
     stem = _sessions._session_stem(session)
-    refs = _sessions.ckpt_refs(stem)
     parts = arg.split()
+    if parts != ["list"]:
+        decision, reason = _permissions.check_permission("revert", {"checkpoint": arg})
+        if decision != "allow":
+            return "ERROR: " + reason
+    if "--full" in parts:
+        usage = "usage: /rewind --full [N] (N = checkpoint number from /rewind list)"
+        if parts[0] != "--full" or len(parts) > 2 or (len(parts) == 2 and not re.fullmatch(r"[0-9]+", parts[1])):
+            return usage
+        root = _sessions.git_repo_root()
+        if root is None:
+            return "ERROR: full rewind requires a Git working tree"
+        if not STATE.CHECKPOINTS_ENABLED:
+            return "ERROR: full rewind requires checkpoints to be enabled"
+        refs = _sessions.ckpt_refs(stem, cwd=root)
+        try:
+            points = session.rewind_points(root, refs)
+            n = (int(parts[1]) if len(parts) == 2 else
+                 next((i for i in range(len(refs), 0, -1) if refs[i - 1] in points), None))
+        except ValueError:
+            return usage
+        except OSError as e:
+            return f"ERROR: cannot read session checkpoints ({e})"
+        if n is None:
+            return "ERROR: no checkpoint with conversation history for this session and working tree"
+        if not 1 <= n <= len(refs):
+            return f"ERROR: no checkpoint #{n} (have {len(refs)}. See /rewind list.)"
+        ref = refs[n - 1]
+        if ref not in points:
+            return f"ERROR: checkpoint #{n} has no rewindable conversation history. See /rewind list."
+        if _permissions.confirm(f"Rewind files and conversation to before turn checkpoint #{n}? "
+                                "The current state will be backed up.") != "yes":
+            return "full rewind cancelled"
+        result, rewound = session.full_rewind(ref, root, points[ref])
+        if rewound and on_rewound is not None:
+            on_rewound()
+        return result
+
+    refs = _sessions.ckpt_refs(stem)
     hard = "hard" in parts
     parts = [p for p in parts if p != "hard"]
     arg = parts[0] if parts else ""
-    if hard:
-        if _permissions.confirm("hard rewind deletes files created after the checkpoint. Continue?") != "yes":
-            return "hard rewind cancelled"
     if arg == "list" or (not arg and not refs):
         if not refs:
             return ("no checkpoints for this session yet (they are created at the "
                     "start of each turn in a git repository)")
         lines = ["checkpoints (oldest first; /rewind N restores, /rewind = latest):"]
-        lines += [f"  {i+1}. {r.rsplit('/', 1)[1]}  {r}" for i, r in enumerate(refs[-20:])]
+        root = _sessions.git_repo_root()
+        try:
+            points = session.rewind_points(root, refs) if root is not None and hasattr(session, "rewind_points") else {}
+        except OSError:
+            points = {}
+        start = max(0, len(refs) - 20)
+        lines += [f"  {i}. {r.rsplit('/', 1)[1]}  {r}" + ("  [--full]" if r in points else "")
+                  for i, r in enumerate(refs[start:], start + 1)]
         return "\n".join(lines)
-    if not arg:
-        return _sessions.git_rewind(refs[-1], hard=hard)
-    if not arg.isdigit():
+    if len(parts) > 1 or (arg and not arg.isdigit()):
         return "usage: /rewind [list|N] [hard]  (N = checkpoint number from /rewind list)"
-    n = int(arg)
+    n = int(arg) if arg else len(refs)
     if not (1 <= n <= len(refs)):
         return f"ERROR: no checkpoint #{n} (have {len(refs)}; see /rewind list)"
+    if hard and _permissions.confirm("hard rewind deletes files created after the checkpoint. Continue?") != "yes":
+        return "hard rewind cancelled"
     return _sessions.git_rewind(refs[n - 1], hard=hard)
 
 def cmd_changes(session) -> str:
@@ -561,17 +748,13 @@ def cmd_model(arg: str, session) -> str:
             lines.append("(model list unavailable — provider unreachable or no models)")
         return "\n".join(lines)
     try:
-        base_url, key, model_id = _providers.resolve_model_ref(arg)
+        prov, model_id = _providers._resolve_model_target(arg)
     except ValueError as e:
         return f"ERROR: {e}"
-    if arg.startswith("@"):
-        # a ref switch also moves the ACTIVE PROVIDER (the model lives there)
-        _providers.set_active_provider(arg[1:].partition(":")[0])
-    STATE.MODEL = arg
+    _providers.select_model(arg, resolved_model_id=model_id)
     ctx = _providers.detect_context_tokens(STATE.MODEL)
     if ctx:
         STATE.CONTEXT_TOKENS = ctx
-    prov = arg[1:].partition(":")[0] if arg.startswith("@") else STATE.ACTIVE_PROVIDER
     return (f"model → {arg}  (provider '@{prov}', id '{model_id}', "
             f"context ~{STATE.CONTEXT_TOKENS})")
 
@@ -619,12 +802,13 @@ def _select_provider(name: str) -> str:
     if name not in STATE.PROVIDERS:
         return f"ERROR: unknown provider '@{name}' (see /providers)"
     _providers.set_active_provider(name)
+    STATE.ACTIVE_MODEL_OVERRIDE = ""
     cfg = STATE.PROVIDERS[name]
     if cfg.get("model"):
         STATE.MODEL = cfg["model"]
     elif STATE.MODEL.startswith("@"):
         # Do not let the old @other:model ref silently route back on next turn.
-        STATE.MODEL = STATE.MODEL.partition(":"[2])
+        STATE.MODEL = STATE.MODEL.partition(":")[2]
     model_note = STATE.MODEL or "(none — select with /models @%s:MODEL)" % name
     models, error = _providers.fetch_models_detail(name)
     lines = [f"active provider → @{name}; model → {model_note} (next turn)"]
@@ -953,10 +1137,13 @@ def _cached_repo_files(include_dotfiles: bool) -> list:
                 except ValueError:
                     continue
                 try:
-                    sz = full.stat().st_size
+                    info = full.lstat()
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    sz = info.st_size
                     sz_s = f"{sz // 1024}KB" if sz >= 1024 else f"{sz}B"
                 except OSError:
-                    sz_s = ""
+                    continue
                 items.append((rel, sz_s))
             if scanned > 1500:
                 break
@@ -964,6 +1151,17 @@ def _cached_repo_files(include_dotfiles: bool) -> list:
         pass
     _AT_FILES_CACHE = (STATE.CWD, include_dotfiles, now, items)
     return items
+
+
+def _file_reference(relative):
+    if '"' in relative or not relative.isprintable():
+        return None
+    if relative in STATE.SUBAGENT_DEFS:
+        relative = f"./{relative}"
+    if re.fullmatch(r"[\w./\-]+", relative):
+        return f"@{relative} "
+    return f'@"{relative}" '
+
 
 def _at_file_menu_items(buffer: str, cursor: int) -> list:
     """When typing `@...` inside a normal prompt, offer defined subagent
@@ -991,11 +1189,34 @@ def _at_file_menu_items(buffer: str, cursor: int) -> list:
     matches = []
     for rel, sz_s in _cached_repo_files(include_dotfiles=q_low.startswith(".")):
         if not q_low or q_low in rel.lower():
-            completion = buffer[:token_start] + f"@{rel} " + after.lstrip(" ")
+            reference = _file_reference(rel)
+            if reference is None:
+                continue
+            completion = buffer[:token_start] + reference + after.lstrip(" ")
             rank = (0 if rel.lower().startswith(q_low) else 1, len(rel), rel)
             matches.append((rank, (completion, f"@{rel}", sz_s)))
     matches.sort(key=lambda r: r[0])
     return agent_items + [item for _, item in matches[:max(1, 30 - len(agent_items))]]
+
+def _revoke_project_trust(session, say):
+    STATE.SESSION_TRUST = False
+    if session is not None:
+        session.trusted = False
+    try:
+        _permissions.set_trusted(STATE.CWD, False)
+    except OSError as e:
+        say(f"ERROR: could not save trust revocation: {_redact(e)}")
+    try:
+        caps = _core.build_capabilities()
+    except Exception as e:
+        # Do not retain a trusted snapshot if an unrelated configuration fails.
+        caps = _core.CapabilitySnapshot(
+            dict(_core.BASE_TOOLS), list(_core.BASE_TOOL_SCHEMAS),
+            _core.PluginRegistry(), [], "You are a coding agent running inside indiecode.")
+        say(f"ERROR: could not reload integrations: {_redact(e)}")
+    _core.install_capabilities(caps)
+    say(f"revoked trust for: {STATE.CWD}")
+
 
 def handle_command(line: str, session: "Session", say=None) -> "tuple | None":
     """Single slash-command dispatcher shared by the readline REPL (fresh and
@@ -1003,11 +1224,18 @@ def handle_command(line: str, session: "Session", say=None) -> "tuple | None":
     self._info. Returns None to continue, or a tuple for the caller to act
     on: ("quit", None) or ("new", fresh_session)."""
     say = say or (lambda msg: print(msg))
-    cmd, _, arg = line.partition(" ")
-    arg = arg.strip()
+    parts = line.split(maxsplit=1)
+    if not parts:
+        return None
+    cmd, *args = parts
+    arg = args[0].strip() if args else ""
     if cmd == "/quit":
         return ("quit", None)
     if cmd == "/mode":
+        from .policy import active_profile
+        if arg in ("edit", "yolo") and active_profile().read_only:
+            say("Workspace policy requires plan mode")
+            return None
         if arg in ("plan", "edit", "yolo"):
             STATE.MODE = arg
             STATE.PERMISSIONS["mode"] = arg
@@ -1047,8 +1275,7 @@ def handle_command(line: str, session: "Session", say=None) -> "tuple | None":
             pruned = _permissions.prune_trust_store()
             say(f"pruned {len(pruned)} stale/expired trust entries" if pruned else "trust store is clean")
         elif sub == "revoke":
-            _permissions.set_trusted(STATE.CWD, False)
-            say(f"revoked trust for: {STATE.CWD}")
+            _revoke_project_trust(session, say)
         elif sub == "ttl":
             if len(parts) < 2:
                 say("usage: /trust ttl <days>")
@@ -1067,18 +1294,59 @@ def handle_command(line: str, session: "Session", say=None) -> "tuple | None":
             say(f"trusted project: {STATE.CWD} (persisted to {STATE.TRUST_FILE})")
     elif cmd == "/about":
         say(_about_info(session))
-    elif cmd == "/sessions":
-        if arg and arg.split()[0] not in ("gc", "search", "export"):
+    elif cmd == "/context":
+        say("\n".join(context_report(session)))
+    elif cmd == "/status":
+        say("\n".join(status_report(session)))
+    elif cmd == "/palette":
+        say("\n".join(f"{name:<12} {description}" for name, (description, _) in COMMAND_SPECS.items()
+                      if arg.casefold() in f"{name} {description}".casefold()))
+    elif cmd == "/files":
+        matches = [f"{rel}  {size}" for rel, size in _cached_repo_files(arg.startswith("."))
+                   if arg.casefold() in rel.casefold()]
+        say("\n".join(matches[:25]) if matches else "No matching files.")
+    elif cmd == "/history":
+        try:
+            lines = _read_history_lines(STATE.HARNESS_HOME / "history")
+        except OSError:
+            lines = []
+        matches = [line.rstrip() for line in reversed(lines) if arg.casefold() in line.casefold()]
+        say("\n".join(matches[:20]) if matches else "No matching prompts.")
+    elif cmd == "/bandwidth":
+        say("TUI usage: /bandwidth low|normal")
+    elif cmd == "/shell":
+        if arg:
             try:
-                path = _sessions.find_session(arg)
-                resumed = _sessions.Session(path=path, messages=_sessions.load_session(path))
-            except (ValueError, RuntimeError) as e:
-                say(f"ERROR: {e}")
+                say(run_shell(arg).text)
+            except KeyboardInterrupt:
+                say("[aborted]")
+        else:
+            say("Usage: /shell COMMAND")
+    elif cmd == "/branch":
+        if arg:
+            say("Usage: /branch")
+            return None
+        try:
+            branch = _branch_session(session)
+        except (OSError, ValueError, RuntimeError) as e:
+            say(f"ERROR: {_redact(e)}")
+            return None
+        session.close()
+        _subagents._clear_finished_subagents()
+        return ("branch", branch)
+    elif cmd == "/sessions":
+        if arg and arg.split()[0] not in ("gc", "search", "export", "pick"):
+            try:
+                resumed = _switch_session(arg, session)
+            except (OSError, ValueError, RuntimeError) as e:
+                say(f"ERROR: {_redact(e)}")
+                return None
+            if resumed is session:
+                say(f"already in session {session.path.stem}")
                 return None
             session.close()
-            say(f"resumed {path}")
             return ("resume", resumed)
-        say(_sessions.cmd_sessions(arg, session))
+        say(_sessions.cmd_sessions("" if arg == "pick" else arg, session))
     elif cmd == "/reload":
         say(_core.reload_capabilities(arg or "all"))
     elif cmd == "/mcps":
@@ -1128,7 +1396,7 @@ def handle_command(line: str, session: "Session", say=None) -> "tuple | None":
 
 def repl(session: "Session | None" = None):
     """Readline REPL. Also serves --resume: the same loop, same commands."""
-    setup_readline()
+    readline = setup_readline()
     if session is None:
         print(banner())
         session = _sessions.Session()
@@ -1141,15 +1409,8 @@ def repl(session: "Session | None" = None):
             break
         if not user:
             continue
-        if user.startswith("/providers key "):
-            # Do not persist inline credentials in readline history.
-            try:
-                import readline
-                n = readline.get_current_history_length()
-                if n:
-                    readline.remove_history_item(n - 1)
-            except Exception:
-                pass
+        if readline is not None and not _skip_history(user):
+            readline.add_history(user)
         if user.startswith("/"):
             res = handle_command(user, session)
             if res is None:
@@ -1157,8 +1418,10 @@ def repl(session: "Session | None" = None):
             action, payload = res
             if action == "quit":
                 break
-            if action in ("new", "resume"):
+            if action in ("new", "resume", "branch"):
                 session = payload
+                if action in ("resume", "branch"):
+                    print(f"{'branched' if action == 'branch' else 'resumed'} {session.path}")
                 continue
             if action == "prompt":
                 user = payload

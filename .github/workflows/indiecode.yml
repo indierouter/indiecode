@@ -1,24 +1,51 @@
 name: indiecode
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+on: [push, pull_request]
+permissions:
+  contents: read
 
 jobs:
-  fix-tests:
+  offline:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
-    - uses: actions/checkout@v4
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-    - name: Run indiecode (stdlib-only, no install needed)
-      env:
-        INDIECODE_BASE_URL: https://api.openai.com/v1
-        INDIECODE_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        INDIECODE_MODEL: gpt-4o
-      run: |
-        python3 harness.py --yolo --json "Fix the failing tests"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python tools/bundle.py --check
+      - run: python tests/run_all.py
+      - run: python -m pip install .
+      - run: cd "$RUNNER_TEMP" && ic --version && indiecode-server --help && indiecode-sdk --help
+      - name: Check release packaging
+        if: matrix.python == '3.12'
+        run: |
+          python -m pip install build
+          python tools/release.py
+          cd dist && sha256sum --check SHA256SUMS
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -t indiecode:test .
+      - name: Test worker limits, isolation and lifecycle
+        run: |
+          for suite in test_sandbox test_provider_relay test_docker_git test_docker_extensions; do
+            HOME="$RUNNER_TEMP" TEST_DOCKER_IMAGE=indiecode:test python3 "tests/$suite.py"
+          done
+      - run: docker run --rm --network none --entrypoint ic indiecode:test doctor --json
+      - name: Run offline tests as the image user with a read-only checkout
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" --workdir /tmp \
+            --entrypoint /usr/bin/tini indiecode:test -- python3 /src/tests/run_all.py
+      - run: docker compose config --quiet

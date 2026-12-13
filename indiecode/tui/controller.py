@@ -13,8 +13,10 @@ from .. import core as _core
 from .. import providers as _providers
 from .. import sessions as _sessions
 from .. import subagents as _subagents
-from ..state import STATE, __version__, strip_ansi
+from ..execution_context import _TOOL_CONTEXT
+from ..state import STATE, __version__, _redact, strip_ansi
 from . import rendering as _rendering
+from .panel import Panel, shortcuts, split_diff
 from .rendering import (Frame, TUI_THEME, SPINNER, _ch_width, _disp_width,
                         _has_markdown, _md_style, _pad_disp, _sgr, _trunc_disp,
                         markdown_lines, read_key, wrap_text)
@@ -26,6 +28,9 @@ class TuiController:
 
     def __init__(self, session):
         self.session = session
+        self.tabs = [Path(str(getattr(session, "path", ""))).stem]
+        self.drafts = {}
+        self.shortcuts = shortcuts(STATE.HARNESS_HOME)
         self.transcript = []          # list of display blocks (the MAIN view)
         self.views = {"main": self.transcript}  # per-agent transcripts
         self.view = "main"           # currently displayed view
@@ -44,6 +49,7 @@ class TuiController:
         self.event_queue = queue.Queue()
         self.steering_queue = queue.Queue()
         self.abort_event = threading.Event()
+        self._rewinding = False
         # confirmation overlay
         self.confirm_prompt = None
         self.confirm_event = None
@@ -51,6 +57,11 @@ class TuiController:
         self.confirm_pending = []  # FIFO of ("confirm", prompt, event, holder) 4-tuples
         # interactive provider/model picker overlay
         self.picker = None          # None or {"tab": "providers"|"models", "query": "", "index": 0, "provider": None}
+        self.panel = None
+        self.low_bandwidth = _rendering._env("INDIECODE_LOW_BANDWIDTH", "HARNESS_LOW_BANDWIDTH").lower() in ("1", "true", "yes", "on")
+        self._last_paint = 0.0
+        self._paint_requested = False
+        self._running_shell = False
         self._pending_fetches = 0   # active async model-list fetches (drives TUI repaint)
         self.expand_tools = False   # Ctrl-O toggles full tool output / diffs
         self._yolo_armed = False    # Shift-Tab after plan arms yolo; second press enters
@@ -91,25 +102,45 @@ class TuiController:
             self.views[name] = []
         return self.views[name]
 
-    def _replace_session(self, session):
+    def _replace_session(self, session, action="resume"):
+        old = Path(str(getattr(self.session, "path", ""))).stem
+        new = Path(str(session.path)).stem
+        if new not in self.tabs:
+            if len(self.tabs) == 9:
+                discarded = self.tabs.pop(0 if self.tabs[0] != old else 1)
+                self.drafts.pop(discarded, None)
+            self.tabs.append(new)
+        self.drafts[old] = (self.input_buffer, self.input_cursor)
+        self._set_composer(*self.drafts.pop(new, ("", 0)))
+        self.history_index = len(self.history)
+        self._history_draft = ""
         self.session = session
+        self._replay_session()
+        self.todos = []
+        verb = {"resume": "resumed", "branch": "branched", "new": "new session"}[action]
+        self._info(f"{verb} {session.path}")
+
+    def _replay_session(self):
         self.transcript = []
         self.views = {"main": self.transcript}
         self.view = "main"
         self._view_scroll = {}
         self.scroll_offset = 0
-        for m in session.messages:
+        self._assistant_block = None
+        self._reasoning_block = None
+        self._tok_est_cache = (-1, -1, 0)
+        for m in self.session.messages:
             role, content = m.get("role"), _core.message_text(m.get("content"))
             if role in ("user", "assistant") and content:
                 self.transcript.append({"type": role, "text": content})
-        self.status["usage"] = session.usage.snapshot()
+        self.status["usage"] = self.session.usage.snapshot()
         self.transcript_version += 1
-        self._info(f"resumed {session.path}")
 
     # --- confirmation queue (parallel tool calls cannot clobber each other) --
 
     def _show_confirm(self, event):
         _, self.confirm_prompt, self.confirm_event, self.confirm_holder = event
+        self._paint_requested = True
 
     def _finish_confirm(self, answer):
         if self.confirm_holder is not None:
@@ -144,6 +175,8 @@ class TuiController:
     # --- worker -----------------------------------------------------------
 
     def spawn_worker(self, message):
+        if isinstance(message, tuple) and message[0] == "shell":
+            return self._spawn_shell(message[1])
         self.transcript.append({"type": "user", "text": message})
         self.transcript.append({"type": "thinking"})
         self.status["working"] = True
@@ -165,6 +198,32 @@ class TuiController:
         t.start()
         return t
 
+    def _spawn_shell(self, command):
+        self._running_shell = self.status["working"] = True
+        self.status["thinking"] = False
+        self._stream_start = time.time()
+        self._note_activity()
+        self.abort_event.clear()
+        self.switch_view("main")
+        self.scroll_offset = 0
+        call_id = "operator-shell"
+        self._process_event(("tool_call", "bash", _core.workflows.filter_output(command), call_id))
+        thread = threading.Thread(target=self._shell_worker, args=(command, call_id), daemon=True)
+        thread.start()
+        return thread
+
+    def _shell_worker(self, command, call_id):
+        try:
+            result = _commands.run_shell(command, abort_event=self.abort_event,
+                                         event_queue=self.event_queue, call_id=call_id)
+            self.event_queue.put(("tool_result", "bash", result.text, call_id, result.ok))
+        except KeyboardInterrupt:
+            self.event_queue.put(("tool_result", "bash", "[aborted]", call_id, False))
+        except Exception as exc:
+            self.event_queue.put(("tool_result", "bash", _redact(exc), call_id, False))
+        finally:
+            self.event_queue.put(("idle", None))
+
     def _worker_run(self):
         try:
             _core.run_turn(self.session.messages, self.session,
@@ -177,6 +236,18 @@ class TuiController:
         except Exception as e:
             self.event_queue.put(("error", f"{type(e).__name__}: {e}"))
         finally:
+            self.event_queue.put(("idle", None))
+
+    def _rewind_worker(self, arg):
+        token = _TOOL_CONTEXT.set({"abort_evt": self.abort_event})
+        try:
+            result = _commands.cmd_rewind(arg, self.session,
+                                          on_rewound=lambda: self.event_queue.put(("rewound",)))
+            self.event_queue.put(("log", result))
+        except Exception as e:
+            self.event_queue.put(("error", _redact(e)))
+        finally:
+            _TOOL_CONTEXT.reset(token)
             self.event_queue.put(("idle", None))
 
     # --- event processing (main thread only) ------------------------------
@@ -192,6 +263,28 @@ class TuiController:
     def _remove_thinking(self):
         if self.transcript and self.transcript[-1]["type"] == "thinking":
             self.transcript.pop()
+            self.transcript_version += 1
+
+    def _tool_block(self, view, call_id, name=None):
+        for block in reversed(view):
+            if block["type"] != "tool" or block["done"]:
+                continue
+            if call_id is not None and block.get("id") == call_id:
+                return block
+            if call_id is None and (name is None or block["name"] == name):
+                return block
+        return None
+
+    def _add_tool_output(self, view, call_id, text):
+        block = self._tool_block(view, call_id)
+        if block is not None:
+            block["stream"] = (block.get("stream", "") + strip_ansi(text))[-4000:]
+            self.transcript_version += 1
+
+    def _set_tool_result(self, view, name, text, call_id=None, ok=None):
+        block = self._tool_block(view, call_id, name)
+        if block is not None:
+            block.update(done=True, result=strip_ansi(text), ok=ok)
             self.transcript_version += 1
 
     def _process_event(self, event):
@@ -228,24 +321,11 @@ class TuiController:
                                     "stream": ""})
             self.transcript_version += 1
         elif kind == "tool_output":
-            call_id, text = event[1], strip_ansi(event[2])
             self._note_activity()
-            for block in reversed(self.transcript):
-                if (block["type"] == "tool" and not block["done"]
-                        and (block.get("id") == call_id or call_id is None)):
-                    block["stream"] = (block.get("stream", "") + text)[-4000:]
-                    self.transcript_version += 1
-                    break
+            text = _core.workflows.filter_output(event[2]) if event[1] == "operator-shell" else event[2]
+            self._add_tool_output(self.transcript, event[1], text)
         elif kind == "tool_result":
-            for block in reversed(self.transcript):
-                if (block["type"] == "tool" and block["name"] == event[1]
-                        and not block["done"]):
-                    block["done"] = True
-                    # strip ANSI: command output may contain color codes that
-                    # would corrupt the terminal if written as literal cells
-                    block["result"] = strip_ansi(event[2])
-                    break
-            self.transcript_version += 1
+            self._set_tool_result(self.transcript, *event[1:])
         elif kind == "done":
             self._remove_thinking()
             self._assistant_block = None
@@ -267,6 +347,11 @@ class TuiController:
             # strip ANSI: log messages may embed cyan()/dim() color codes
             self.transcript.append({"type": "info", "text": strip_ansi(event[1])})
             self.transcript_version += 1
+        elif kind == "rewound":
+            self._replay_session()
+            self.todos = []
+            self._branch_cache = (0.0, "")
+            _subagents._clear_finished_subagents()
         elif kind == "subagent_start":
             name, model = event[1], event[2]
             view = self._view_for(name)
@@ -280,24 +365,13 @@ class TuiController:
             name, tool, args = event[1], event[2], event[3]
             self._view_for(name).append({"type": "tool", "name": tool,
                                          "args": args, "done": False,
+                                         "id": event[4] if len(event) > 4 else None,
                                          "result": "", "stream": ""})
             self.transcript_version += 1
         elif kind == "subagent_tool_output":
-            name, call_id, text = event[1], event[2], strip_ansi(event[3])
-            for block in reversed(self._view_for(name)):
-                if block["type"] == "tool" and not block["done"]:
-                    block["stream"] = (block.get("stream", "") + text)[-4000:]
-                    self.transcript_version += 1
-                    break
+            self._add_tool_output(self._view_for(event[1]), *event[2:])
         elif kind == "subagent_tool_result":
-            name, tool, result = event[1], event[2], event[3]
-            for block in reversed(self._view_for(name)):
-                if (block["type"] == "tool" and block["name"] == tool
-                        and not block["done"]):
-                    block["done"] = True
-                    block["result"] = strip_ansi(result)
-                    break
-            self.transcript_version += 1
+            self._set_tool_result(self._view_for(event[1]), *event[2:])
         elif kind == "subagent_done":
             name, result, status = event[1], event[2], event[3]
             view = self._view_for(name)
@@ -309,6 +383,8 @@ class TuiController:
             self.transcript_version += 1
         elif kind == "idle":
             self._remove_thinking()
+            self._rewinding = False
+            self._running_shell = False
             self.status["working"] = False
             self.status["thinking"] = False
             self.transcript_version += 1
@@ -420,7 +496,7 @@ class TuiController:
         if block["type"] == "thinking" or (block["type"] == "tool" and not block.get("done")):
             return self._block_lines_uncached(block, width)
         signature = (self.expand_tools,) + tuple(
-            block.get(k) for k in ("type", "name", "text", "args", "result", "stream", "done"))
+            block.get(k) for k in ("type", "name", "text", "args", "result", "stream", "done", "ok"))
         cached = block.get("_lines")
         if cached is not None and cached[0] == width and cached[1] == signature:
             return cached[2]
@@ -432,6 +508,9 @@ class TuiController:
         out = []
         raw = text.splitlines()
         shown = raw[:limit]
+        if self.expand_tools and width >= 110:
+            out.extend(split_diff(shown, width))
+            shown = []
         for ln in shown:
             if ln.startswith("+++") or ln.startswith("---"):
                 st = _sgr(fg=TUI_THEME["second"], bold=True)
@@ -489,9 +568,10 @@ class TuiController:
         elif t == "tool":
             done = bool(block.get("done"))
             res = block.get("result") or ""
-            is_err = done and res.startswith("ERROR:")
+            ok = block.get("ok")
+            is_err = done and (not ok if ok is not None else res.startswith("ERROR:"))
             if not done:
-                icon = SPINNER[int(time.time() * 8) % len(SPINNER)]
+                icon = "•" if self.low_bandwidth else SPINNER[int(time.time() * 8) % len(SPINNER)]
                 icon_st = _sgr(fg=TUI_THEME["accent"], bg=TUI_THEME["chip"], bold=True)
             elif is_err:
                 icon = "✗"
@@ -525,7 +605,8 @@ class TuiController:
             out.append([])
         elif t == "thinking":
             frame = int(time.time() * 8) % len(SPINNER)
-            out.append([(f" {SPINNER[frame]} Thinking", dim_it)])
+            icon = "•" if self.low_bandwidth else SPINNER[frame]
+            out.append([(f" {icon} Thinking", dim_it)])
         elif t == "error":
             out.append([(block["text"], _sgr(fg=TUI_THEME["red"]))])
             out.append([])
@@ -546,9 +627,9 @@ class TuiController:
             ("", _sgr()),
             ("Ctrl-P  providers & models    /effort  thinking level    /mode  plan·edit·yolo",
              _sgr(fg=TUI_THEME["second"])),
-            ("@file   attach file/image     Ctrl-V   paste image       Ctrl-O expand diffs",
+            ("Ctrl-K  command palette      Ctrl-F  files            Ctrl-R  history",
              _sgr(fg=TUI_THEME["second"])),
-            ("Ctrl-G  open $EDITOR          /copy    clipboard         Alt-Enter newline",
+            ("Ctrl-T  workspace status      Ctrl-G  open $EDITOR     Alt-Enter newline",
              _sgr(fg=TUI_THEME["tert"])),
         ]
         cy = y0 + max(0, (height - len(card)) // 3)
@@ -567,6 +648,13 @@ class TuiController:
 
     def render(self, term):
         cols, rows = term.size()
+        now = time.monotonic()
+        resizing = self._frame_cols != cols or self._frame_rows != rows
+        if (self.low_bandwidth and self.status["working"] and not (resizing or self._paint_requested)
+                and now - self._last_paint < 0.25):
+            return
+        self._last_paint = now
+        self._paint_requested = False
         if self._frame is None or self._frame_cols != cols or self._frame_rows != rows:
             self._frame = Frame(cols, rows)
             self._frame_cols = cols
@@ -634,6 +722,8 @@ class TuiController:
             self._render_confirm(frame, cols, rows)
         elif self.picker is not None:
             self._render_picker(frame, cols, rows)
+        elif self.panel is not None:
+            self.panel.render(frame)
         sys.stdout.write(frame.render())
         sys.stdout.flush()
 
@@ -642,7 +732,7 @@ class TuiController:
         if not self.status["working"] or width < 18:
             frame.text(x0, y, "─" * width, line_st)
             return
-        sp = SPINNER[int(time.time() * 8) % len(SPINNER)]
+        sp = "•" if self.low_bandwidth else SPINNER[int(time.time() * 8) % len(SPINNER)]
         active_tool = None
         for blk in reversed(self.transcript[-6:]):
             if blk.get("type") == "tool" and not blk.get("done"):
@@ -683,6 +773,9 @@ class TuiController:
     def _render_input(self, frame, y, x0, width, height=1):
         avail = max(1, width - 2)
         text = self.input_buffer
+        key_start = _commands._provider_key_start(text)
+        if key_start is not None:
+            text = text[:key_start] + re.sub(r"[^\n]", "*", text[key_start:])
         cursor = max(0, min(self.input_cursor, len(text)))
         if not text:
             frame.text(x0, y, "› ", _sgr(fg=TUI_THEME["accent"], bold=True))
@@ -741,7 +834,7 @@ class TuiController:
         used = self._cached_tokens()
         pct = round(100 * used / STATE.CONTEXT_TOKENS) if STATE.CONTEXT_TOKENS else 0
         bar, bar_color = self._ctx_bar(pct)
-        cwd = os.getcwd()
+        cwd = str(STATE.CWD)
         home = str(Path.home())
         if cwd.startswith(home):
             cwd = "~" + cwd[len(home):] or "~"
@@ -749,6 +842,11 @@ class TuiController:
                 (f" {bar} ", _sgr(fg=bar_color)),
                 (f"{pct}% ({_commands._fmt_ctx(STATE.CONTEXT_TOKENS)})", _sgr(fg=TUI_THEME["second"])),
                 (f" · 📁 {cwd}", _sgr(fg=TUI_THEME["second"]))]
+        if len(self.tabs) > 1:
+            current = Path(str(self.session.path)).stem
+            badges = " ".join(f"[{i}]" if stem == current else str(i)
+                              for i, stem in enumerate(self.tabs, 1))
+            segs.insert(1, (f" Alt {badges} ", _sgr(fg=TUI_THEME["accent"])))
         if self.status["working"]:
             segs.append((f" · {self._tok_rate():.0f} tok/s",
                          _sgr(fg=TUI_THEME["second"])))
@@ -822,18 +920,46 @@ class TuiController:
         self.transcript_version += 1
 
     def _run_command(self, cmd_line):
-        cmd = cmd_line.strip().partition(" ")[0]
-        arg = cmd_line.strip().partition(" ")[2].strip()
-        if self.status["working"] and cmd in ("/compact", "/init", "/new", "/rewind", "/model", "/models", "/providers"):
+        cmd, *args = cmd_line.split(maxsplit=1)
+        arg = args[0].strip() if args else ""
+        if self.status["working"] and cmd in ("/compact", "/init", "/new", "/branch", "/rewind", "/shell",
+                                               "/model", "/models", "/providers"):
             # these mutate session.messages / call the model on the main
             # thread — never run them while the worker is mid-turn
             self._info("[busy: wait for the current turn to finish]")
             return None
-        if self.status["working"] and cmd == "/sessions" and arg and not arg.startswith(("gc", "search", "export")):
+        if (self.status["working"] and cmd == "/sessions" and arg
+                and arg.split()[0] not in ("gc", "search", "export", "pick")):
             self._info("[busy: cannot switch sessions during a turn]")
             return None
+        if self.status["working"] and cmd == "/trust" and re.match(r"revoke(?:\s|$)", arg, re.I):
+            self._info("[busy: wait for the current turn to finish]")
+            return None
         if cmd == "/quit":
+            if self._rewinding:
+                self._info("[busy: wait for rewind to finish]")
+                return None
             return "quit"
+        if cmd == "/shell" and arg:
+            self.pending_message = ("shell", arg)
+            return None
+        if cmd == "/bandwidth":
+            if arg in ("low", "normal"):
+                self.low_bandwidth = arg == "low"
+            self._info(f"Bandwidth: {'low' if self.low_bandwidth else 'normal'} (/bandwidth low|normal)")
+            return None
+        panel = {"/palette": "palette", "/files": "files", "/history": "history",
+                 "/status": "status", "/context": "context"}.get(cmd)
+        if panel or (cmd == "/sessions" and (arg == "pick" or arg.startswith("pick "))):
+            self._open_panel(panel or "sessions", arg if panel else arg[4:].lstrip())
+            return None
+        if cmd == "/rewind" and {"hard", "--full"}.intersection(arg.split()):
+            self._rewinding = self.status["working"] = True
+            self._stream_start = time.time()
+            self._note_activity()
+            self.abort_event.clear()
+            threading.Thread(target=self._rewind_worker, args=(arg,), daemon=True).start()
+            return None
         if cmd in ("/providers", "/models", "/model") and arg == "pick":
             self.open_picker("providers" if cmd == "/providers" else "models")
             return None
@@ -851,29 +977,15 @@ class TuiController:
                     self._info(f"no subagent view '{arg}' (see /agents)")
                 return None
             return _commands.handle_command(cmd_line, self.session, say=self._info)
-        if cmd == "/new":
-            # TUI-specific: a fresh session also clears the transcript view
-            self.session.close()
-            _subagents._clear_finished_subagents()
-            self.session = _sessions.Session()
-            self.transcript = []
-            self.views = {"main": self.transcript}
-            self.view = "main"
-            self._view_scroll = {}
-            self.scroll_offset = 0
-            self.status["usage"] = {}
-            self.transcript_version += 1
-            self._info(f"new session: {self.session.path}")
-            return None
         # everything else (/mode /think /trust /about /models /model
         # /providers /perms /agents /changes /compact /init) goes through
         # the shared dispatcher
         result = _commands.handle_command(cmd_line, self.session, say=self._info)
-        if result and result[0] == "resume":
-            self._replace_session(result[1])
+        if result and result[0] in ("resume", "new", "branch"):
+            self._replace_session(result[1], result[0])
             return None
         if result and result[0] == "prompt":
-            if self.status["working"]:
+            if self.status["working"] and not (self._rewinding or self._running_shell):
                 self.steering_queue.put(result[1])
                 self._info(f"[queued: {result[1][:60]}]")
             else:
@@ -882,7 +994,87 @@ class TuiController:
         return result
 
     def wait_for_key(self, timeout):
+        if timeout is not None and self.low_bandwidth:
+            timeout = max(0.125, timeout)
         return read_key(timeout)
+
+    def _open_panel(self, kind, query=""):
+        if kind == "palette":
+            title = "Command palette"
+            rows = [(command, details[0], command) for command, details in sorted(_commands.COMMAND_SPECS.items())]
+            rows += [(command, info["description"], command) for command, info in
+                     sorted(_commands.discover_custom_commands().items())]
+        elif kind == "files":
+            title = "Workspace files"
+            rows = [(path, size, path) for path, size in _commands._cached_repo_files(query.startswith("."))
+                    if _commands._file_reference(path) is not None]
+        elif kind == "history":
+            title = "Prompt history"
+            rows = [(prompt.replace("\n", " ↵ "), "", prompt) for prompt in reversed(self.history)]
+        elif kind == "sessions":
+            title = "Saved sessions"
+            try:
+                paths = _sessions.list_sessions()[-100:]
+            except OSError as exc:
+                self._info(_redact(exc))
+                paths = []
+            rows = [(path.stem, "current" if path == self.session.path else "", path.stem)
+                    for path in reversed(paths)]
+        else:
+            title = "Workspace status" if kind == "status" else "Context and usage"
+            report = _commands.status_report(self.session) if kind == "status" else _commands.context_report(self.session)
+            if kind == "status" and (branch := self._git_branch_badge()):
+                report.insert(1, branch)
+            rows = [(line, "", None) for line in report]
+        self.panel = Panel(kind, title, rows, query)
+
+    def _set_composer(self, text, cursor=None):
+        self.input_buffer = text
+        self.input_cursor = len(text) if cursor is None else cursor
+        self.menu_index = 0
+        self.menu_dismissed = True
+
+    def _handle_panel_key(self, key):
+        panel = self.panel
+        if key in (("escape",), ("ctrl", "c")):
+            self.panel = None
+        elif key in (("up",), ("down",), ("pageup",), ("pagedown",)):
+            panel.move({"up": -1, "down": 1, "pageup": -8, "pagedown": 8}[key[0]])
+        elif key[0] == "wheel":
+            panel.move(-3 if key[1] == "up" else 3)
+        elif key == ("ctrl", "r") and panel.kind in ("files", "sessions", "status", "context"):
+            self._open_panel(panel.kind, panel.query)
+        elif key == ("enter",):
+            value = panel.selected()
+            if panel.kind in ("context", "status"):
+                self.panel = None
+            elif value is not None:
+                self.panel = None
+                if panel.kind == "sessions":
+                    return self._run_command(f"/sessions {value}")
+                if panel.kind == "files":
+                    reference = _commands._file_reference(value)
+                    before = self.input_buffer[:self.input_cursor]
+                    after = self.input_buffer[self.input_cursor:]
+                    insert = (" " if before and not before[-1].isspace() else "") + reference
+                    self._set_composer(before + insert + after, len(before + insert))
+                elif panel.kind == "palette":
+                    self._set_composer(value + " ")
+                else:
+                    self._set_composer(value)
+        elif key == ("backspace",) or key == ("ctrl", "u") or key[0] in ("char", "paste"):
+            query = panel.query
+            if key == ("backspace",):
+                query = query[:-1]
+            elif key == ("ctrl", "u"):
+                query = ""
+            else:
+                query += "".join(char for char in key[1][:256] if char.isprintable())
+            if panel.kind == "files" and query.startswith(".") != panel.query.startswith("."):
+                self._open_panel(panel.kind, query)
+            else:
+                panel.query, panel.index = query[:256], 0
+        return None
 
     # --- interactive provider / model picker ------------------------------
 
@@ -1100,26 +1292,26 @@ class TuiController:
 
     def _load_history(self) -> list:
         hist = STATE.HARNESS_HOME / "history"
-        if not hist.is_file():
-            return []
         try:
-            lines = [ln for ln in hist.read_text(errors="replace").splitlines() if ln.strip()]
+            lines = [ln.rstrip("\n") for ln in _commands._read_history_lines(hist) if ln.strip()]
             return lines[-500:]
         except OSError:
             return []
 
     def _record_history(self, text: str):
         text = text.strip()
-        if not text:
-            return
-        if not self.history or self.history[-1] != text:
+        if (text and not _commands._skip_history(text)
+                and (not self.history or self.history[-1] != text)):
             self.history.append(text)
             if len(self.history) > 500:
                 self.history = self.history[-500:]
             try:
                 hist = STATE.HARNESS_HOME / "history"
                 hist.parent.mkdir(parents=True, exist_ok=True)
-                with open(hist, "a", errors="replace") as f:
+                fd = os.open(hist, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                             | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "a", errors="replace") as f:
+                    os.fchmod(f.fileno(), 0o600)
                     f.write(text.replace("\n", " ") + "\n")
             except OSError:
                 pass
@@ -1145,7 +1337,8 @@ class TuiController:
 
     def menu_items(self):
         """Visible dropdown candidates for the current input line."""
-        if self.menu_dismissed or self.confirm_prompt is not None or self.picker is not None:
+        if (self.menu_dismissed or self.confirm_prompt is not None or self.picker is not None or self.panel is not None
+                or _commands._provider_key_start(self.input_buffer) is not None):
             return []
         if self.input_buffer.startswith("/"):
             return _commands.command_menu_items(self.input_buffer)
@@ -1255,12 +1448,15 @@ class TuiController:
 
     def handle_key(self, key):
         """Returns 'quit' if the TUI should exit, else None."""
+        self._paint_requested = True
         if self.confirm_prompt is not None:  # overlay takes priority
             if key == ("char", "y"):
                 answer = "yes"
             elif key == ("char", "a") and "[a]lways" in (self.confirm_prompt or ""):
                 answer = "always"
-            elif key in (("char", "n"), ("escape",), ("enter",), ("ctrl", "d")):
+            elif key in (("char", "n"), ("escape",), ("enter",), ("ctrl", "c"), ("ctrl", "d")):
+                if key == ("ctrl", "c") and self.status["working"]:
+                    self.abort_event.set()
                 answer = "no"
             else:
                 return None
@@ -1268,12 +1464,23 @@ class TuiController:
             return None
         if self.picker is not None:
             return self._handle_picker_key(key)
+        if self.panel is not None:
+            return self._handle_panel_key(key)
         # Any key other than Shift-Tab cancels armed YOLO; any key other than Ctrl-C cancels exit-confirm
         if key != ("shift_tab",):
             self._yolo_armed = False
         if key != ("ctrl", "c"):
             self._ctrl_c_ts = 0.0
+        if key[0] == "alt" and isinstance(key[1], bytes) and len(key[1]) == 1 and b"1" <= key[1] <= b"9":
+            index = int(key[1]) - 1
+            if index < len(self.tabs):
+                return self._run_command("/sessions " + self.tabs[index])
+            return None
         if key == ("shift_tab",):
+            from ..policy import active_profile
+            if active_profile().read_only:
+                self._info("[read-only workspace policy]")
+                return None
             cur = STATE.PERMISSIONS.get("mode", STATE.MODE)
             if cur == "edit":
                 STATE.MODE = "plan"
@@ -1310,6 +1517,12 @@ class TuiController:
         if key == ("ctrl", "p"):
             self.open_picker("models")
             return None
+        panels = {("ctrl", "k"): "palette", ("ctrl", "f"): "files",
+                  ("ctrl", "r"): "history", ("ctrl", "t"): "status"}
+        panels.update(self.shortcuts)
+        if key in panels:
+            self._open_panel(panels[key])
+            return None
         if key == ("ctrl", "v"):
             self._attach_clipboard_image()
             return None
@@ -1339,7 +1552,7 @@ class TuiController:
                     or bool(re.fullmatch(r"/(?:model|models) @[^:]+", completed))
                     or completed in ("/providers add", "/providers key",
                                      "/providers default", "/providers remove",
-                                     "/sessions search", "/sessions export")
+                                     "/sessions search", "/sessions export", "/shell")
                 )
                 if needs_more:
                     self._accept_menu(items)
@@ -1365,9 +1578,11 @@ class TuiController:
                 # typing a message means talking to the MAIN agent — jump back
                 self.switch_view("main")
             if self.status["working"]:
-                self.steering_queue.put(text)  # delivered between rounds
-                self.transcript.append({"type": "info", "text": f"[steered: {text[:60]}]"})
-                self.transcript_version += 1
+                if self._rewinding or self._running_shell:
+                    self.pending_message = text
+                else:
+                    self.steering_queue.put(text)  # delivered between rounds
+                    self._info(f"[steered: {text[:60]}]")
             else:
                 self.pending_message = text
             return None
@@ -1457,7 +1672,7 @@ class TuiController:
         elif key in (("alt", b"n"), ("alt", b"N"), ("ctrl", "n")):
             self._history_step(1)
         elif key == ("ctrl", "d") and not self.input_buffer:
-            return "quit"
+            return self._run_command("/quit")
         return None
 
 

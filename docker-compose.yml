@@ -1,24 +1,39 @@
-version: "3.8"
-
 services:
   indiecode:
     build: .
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
-      - INDIECODE_HOME=/home/indiecode/.indiecode
-      - INDIECODE_BASE_URL=${INDIECODE_BASE_URL:-http://localhost:8013/v1}
-      - INDIECODE_MODEL=${INDIECODE_MODEL:-Qwen/Qwen4-35B-A3B}
-      - INDIECODE_API_KEY=${INDIECODE_API_KEY:-ollama}
+      INDIECODE_HOME: /home/indiecode/.indiecode
+      INDIECODE_BASE_URL: ${INDIECODE_BASE_URL:-http://host.docker.internal:8013/v1}
+      INDIECODE_MODEL: ${INDIECODE_MODEL:-Qwen/Qwen4-35B-A3B}
+      INDIECODE_API_KEY: ${INDIECODE_API_KEY:-ollama}
+      INDIECODE_SERVER_API_KEY_FILE: /run/secrets/server_keys
+      INDIECODE_WORKSPACE_ROOT: /work
+      INDIECODE_SERVER_SANDBOX: process
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    secrets:
+      - server_keys
     volumes:
       - indiecode-state:/home/indiecode/.indiecode
       - ./work:/work
-    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 40s
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/v1/health')"]
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3)"]
       interval: 30s
-      timeout: 10s
+      timeout: 5s
       retries: 3
 
 volumes:
   indiecode-state:
+
+secrets:
+  server_keys:
+    file: ${INDIECODE_SERVER_KEYS_PATH:-./.indiecode-server-keys}

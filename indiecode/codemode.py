@@ -8,6 +8,7 @@ Python, and emit distilled output.
 import ast
 import difflib
 import json
+import itertools
 import math
 import re
 import sys
@@ -27,6 +28,7 @@ CODEMODE_SEMAPHORE = threading.Semaphore(CODEMODE_MAX_WORKERS)
 CODEMODE_STORE_MAX_ITEM = 262_144
 CODEMODE_STORE_MAX_TOTAL = 1_048_576
 CODEMODE_MAX_CALLS = 10_000
+CODEMODE_MAX_TOOL_CALLS = 256
 
 _CODEMODE_SAFE_BUILTINS = {
     "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
@@ -115,9 +117,15 @@ def tool_codemode(code: str, timeout: int = 120):
     except (SyntaxError, ValueError, json.JSONDecodeError) as e:
         return ToolResult.failure(f"Script failed (0.00s)\nScript error: {type(e).__name__}: {e}")
 
-    eff_timeout = float(opts.get("timeout", opts.get("timeout_ms", timeout * 1000) / 1000
-                                 if "timeout_ms" in opts else timeout) or 120)
-    max_out_chars = int(opts.get("max_output_chars", MAX_BYTES))
+    try:
+        eff_timeout = float(opts.get("timeout", timeout))
+        if "timeout_ms" in opts and "timeout" not in opts:
+            eff_timeout = float(opts["timeout_ms"]) / 1000
+        max_out_chars = int(opts.get("max_output_chars", MAX_BYTES))
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0 or max_out_chars <= 0:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        return ToolResult.failure("ERROR: codemode requires positive, finite limits")
 
     acquired = False
     wait_deadline = time.monotonic() + min(60.0, eff_timeout)
@@ -130,6 +138,24 @@ def tool_codemode(code: str, timeout: int = 120):
 
     started = time.monotonic()
     deadline = started + eff_timeout
+    class Cancellation:
+        def is_set(self):
+            return time.monotonic() >= deadline or (abort_evt is not None and abort_evt.is_set())
+
+    cancel = Cancellation()
+    tool_calls = itertools.count()
+
+    def check_deadline():
+        if abort_evt is not None and abort_evt.is_set():
+            raise KeyboardInterrupt
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"codemode script timed out after {eff_timeout:g}s")
+
+    def admit_tool():
+        check_deadline()
+        if next(tool_calls) >= CODEMODE_MAX_TOOL_CALLS:
+            raise RuntimeError("codemode tool call limit exceeded")
+
     text_items: list[str] = []
     console_lines: list[str] = []
     emit_count = [0]
@@ -176,10 +202,11 @@ def tool_codemode(code: str, timeout: int = 120):
             call_args = kwargs_dict
 
         def _run():
+            admit_tool()
             tok = _TOOL_CONTEXT.set({**ctx, "in_codemode": True})
             try:
                 return _core._execute_one_tool_result(
-                    tname, json.dumps(call_args), abort_evt=abort_evt,
+                    tname, json.dumps(call_args), abort_evt=cancel,
                     event_queue=event_queue, capabilities=capabilities,
                     runtime=runtime, allowed_tools=allowed_tools,
                     session_stem=ctx.get("session_stem") or "")
@@ -187,6 +214,7 @@ def tool_codemode(code: str, timeout: int = 120):
                 _TOOL_CONTEXT.reset(tok)
 
         res = _untraced(_run)
+        check_deadline()
         if raise_on_err and not res.ok:
             raise RuntimeError(res.text)
         return res
@@ -208,7 +236,9 @@ def tool_codemode(code: str, timeout: int = 120):
 
     def _parallel(calls, max_workers: int = 8):
         def _run_batch():
-            calls_list = list(calls)
+            calls_list = list(itertools.islice(calls, CODEMODE_MAX_TOOL_CALLS + 1))
+            if len(calls_list) > CODEMODE_MAX_TOOL_CALLS:
+                raise ValueError("parallel batch exceeds tool call limit")
             if not calls_list:
                 return []
             workers = max(1, min(int(max_workers or 8), 8, len(calls_list)))
@@ -217,17 +247,18 @@ def tool_codemode(code: str, timeout: int = 120):
             def _one(idx, item):
                 if not isinstance(item, (tuple, list)) or len(item) != 2:
                     raise ValueError("parallel() items must be (tool_name, args_dict) pairs")
+                admit_tool()
                 tname, targs = item
                 if tname == "codemode":
                     return {"tool": tname, "ok": False, "output": "ERROR: recursive codemode blocked"}
                 tok = _TOOL_CONTEXT.set({**ctx, "in_codemode": True})
                 try:
                     r = _core._execute_one_tool_result(
-                        str(tname), json.dumps(targs or {}), abort_evt=abort_evt,
+                        str(tname), json.dumps(targs or {}), abort_evt=cancel,
                         event_queue=event_queue, capabilities=capabilities,
                         runtime=runtime, allowed_tools=allowed_tools,
                         session_stem=ctx.get("session_stem") or "")
-                    return {"tool": str(tname), "ok": r.ok, "output": r.text}
+                    return {"tool": str(tname), "ok": r.ok, "output": r.text, "metadata": r.metadata}
                 finally:
                     _TOOL_CONTEXT.reset(tok)
 
@@ -237,7 +268,9 @@ def tool_codemode(code: str, timeout: int = 120):
                     out[i] = fut.result()
             return out
 
-        return _untraced(_run_batch)
+        result = _untraced(_run_batch)
+        check_deadline()
+        return result
 
     def _bump_emit():
         emit_count[0] += 1
@@ -334,10 +367,7 @@ def tool_codemode(code: str, timeout: int = 120):
         if event in ("line", "call") and frame.f_code.co_filename == "<codemode>":
             steps[0] += 1
             if (steps[0] & 63) == 0:
-                if abort_evt is not None and abort_evt.is_set():
-                    raise KeyboardInterrupt
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"codemode script timed out after {eff_timeout:.1f}s")
+                check_deadline()
         return _tracer
 
     script_err = None
@@ -353,8 +383,11 @@ def tool_codemode(code: str, timeout: int = 120):
             pass
         finally:
             sys.settrace(prev_trace)
+        check_deadline()
     except KeyboardInterrupt:
-        raise
+        if (abort_evt is not None and abort_evt.is_set()) or time.monotonic() < deadline:
+            raise
+        script_err = f"codemode script timed out after {eff_timeout:g}s"
     except Exception as e:
         script_err = f"{type(e).__name__}: {e}"
     finally:
@@ -383,13 +416,13 @@ def tool_codemode(code: str, timeout: int = 120):
 
     full_out = "\n".join(sections)
     if len(full_out) > max_out_chars:
-        spool_path = spool_output(full_out, prefix="codemode-")
-        head_n = max(500, int(max_out_chars * 0.7))
-        tail_n = max(300, int(max_out_chars * 0.25))
+        spool_path = spool_output(full_out, tag="codemode")
+        head_n = int(max_out_chars * 0.7)
+        tail_n = int(max_out_chars * 0.25)
         omitted = len(full_out) - head_n - tail_n
         full_out = (full_out[:head_n]
                     + f"\n\n[... {omitted} chars omitted; full output saved to {spool_path} ...]\n\n"
-                    + full_out[-tail_n:])
+                    + (full_out[-tail_n:] if tail_n else ""))
     if script_err is not None:
         return ToolResult.failure(full_out)
     return ToolResult(full_out, ok=True)

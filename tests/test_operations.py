@@ -1,0 +1,191 @@
+"""Regression tests for offline commands, tool boundaries and automation outcomes."""
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+from fake_openai import FakeOpenAI
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import indiecode as h
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.home = self.root / "home"
+        self.workspace = self.root / "work"
+        self.workspace.mkdir()
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("HARNESS_", "INDIECODE_"))}
+        self.env.update(HOME=str(self.root), INDIECODE_HOME=str(self.home),
+                        INDIECODE_MODEL="fake-model", INDIECODE_API_KEY="test-provider-key")
+
+    def cli(self, *args, stdin="", code=0, bundle=False):
+        command = [str(ROOT / "harness.py")] if bundle else ["-m", "indiecode"]
+        p = subprocess.run([sys.executable, *command, *args, "--json", "--cwd", str(self.workspace)],
+                           input=stdin, text=True, env=self.env, cwd=ROOT, timeout=15, capture_output=True)
+        self.assertEqual(p.returncode, code, (p.stdout, p.stderr))
+        return [json.loads(line) for line in p.stdout.splitlines()]
+
+    def test_local_commands_need_no_state_or_provider(self):
+        self.assertTrue(self.cli("doctor")[0]["ok"])
+        self.assertEqual(self.cli("inspect", "disk", bundle=True)[0]["disk"]["path"], str(self.workspace))
+        self.assertFalse(self.home.exists())
+
+    def test_doctor_validates_inputs_without_running_credential_commands(self):
+        self.home.mkdir()
+        path = self.home / "providers.json"
+        marker = self.root / "executed"
+        path.write_text(json.dumps({"local": {"base_url": "http://localhost:1",
+                                              "default": True, "model": "example",
+                                              "api_key_command": ["touch", str(marker)]}}))
+        report, = self.cli("doctor")
+        self.assertIn("@local:example", [c["detail"] for c in report["checks"]])
+        self.assertFalse(marker.exists())
+        for broken in ("{", '{"providers": []}', '{"bad": {}}'):
+            path.write_text(broken)
+            report, = self.cli("doctor", code=1)
+            self.assertFalse(report["ok"])
+        path.unlink()
+        self.env["INDIECODE_MAX_ROUNDS"] = "invalid"
+        self.assertFalse(self.cli("doctor", code=1)[0]["ok"])
+        self.assertEqual(self.cli("run", "check", code=2)[0]["reason"], "configuration")
+
+    def test_failed_services_are_explicit(self):
+        self.assertNotIn("services", self.cli("inspect")[0])
+        result = subprocess.CompletedProcess([], 0, "example.service loaded failed failed Example\n")
+        with patch("indiecode.operations.subprocess.run", return_value=result) as run:
+            data = h.core.operations.inspect_host("services")
+            self.assertEqual(run.call_args.args[0][:2], ["systemctl", "--failed"])
+            self.assertEqual(data["services"], {"failed_count": 1, "failed": ["example.service"]})
+
+    def test_malformed_policy_does_not_grant_edit(self):
+        self.home.mkdir()
+        (self.home / "permissions.json").write_text('{"deny": "wrong type"}')
+        self.assertFalse(self.cli("doctor", code=1)[0]["ok"])
+        self.assertEqual(self.cli("run", "check", code=2)[0]["reason"], "configuration")
+        self.cli("verify", "--command", "touch should-not-exist", code=3)
+        self.assertFalse((self.workspace / "should-not-exist").exists())
+
+    def test_standalone_verification(self):
+        self.assertTrue(self.cli("verify", "--command", "test -d .")[-1]["ok"])
+        event = self.cli("verify", "--command", "exit 7", code=4)[-1]
+        self.assertFalse(event["ok"])
+        self.assertEqual(event["exit_code"], 7)
+        self.env["INDIECODE_MODE"] = "plan"
+        self.cli("verify", "--command", "true", code=3)
+
+    def test_json_multiline_resume_and_verification(self):
+        with FakeOpenAI() as fake:
+            self.env["INDIECODE_BASE_URL"] = fake.base_url
+            events = self.cli(stdin="first\nsecond", bundle=True)
+            self.assertEqual(fake.requests[0]["messages"][-1]["content"], "first\nsecond")
+            session = next(e["session_id"] for e in events if e["type"] == "session")
+            self.assertEqual(events[-1]["type"], "done")
+            events = self.cli("run", "--resume", session, "--verify", "exit 1", "next", code=4)
+            self.assertEqual(events[-1]["reason"], "verification_failed")
+            self.assertNotIn("done", [e["type"] for e in events])
+            self.assertEqual(fake.requests[-1]["messages"][-3]["content"], "first\nsecond")
+            self.assertFalse(list((self.home / "sessions").glob("*.lock")))
+
+    def test_review_staged_literal_patch_and_no_extensions(self):
+        git = lambda *args: subprocess.run(["git", *args], cwd=self.workspace, check=True)
+        git("init", "-q")
+        (self.workspace / "local.txt").write_text("do not attach")
+        (self.workspace / "sample").write_text("@local.txt")
+        git("add", "sample")
+        (self.workspace / "sample").write_text("unstaged")
+        self.home.mkdir()
+        (self.home / "hooks.json").write_text('{"on_user_prompt": [{"command": "exit 1"}]}')
+        with FakeOpenAI() as fake:
+            self.env["INDIECODE_BASE_URL"] = fake.base_url
+            self.cli("review", "--staged")
+            req = fake.requests[-1]
+            content = req["messages"][-1]["content"]
+            self.assertIn("+@local.txt", content)
+            self.assertNotIn("do not attach", content)
+            self.assertNotIn("unstaged", content)
+            self.assertNotIn("bash", {t["function"]["name"] for t in req["tools"]})
+
+    def test_prompt_file_round_limit_and_tool_ids(self):
+        prompt = self.root / "prompt"
+        prompt.write_text("run quick")
+        with FakeOpenAI() as fake:
+            self.env["INDIECODE_BASE_URL"] = fake.base_url
+            events = self.cli("run", "--prompt-file", str(prompt), "--max-rounds", "1", code=6)
+        self.assertEqual(events[-1]["reason"], "max_rounds")
+        self.assertEqual([e["tool_call_id"] for e in events if e["type"] in ("tool_call", "tool_result")],
+                         ["call_quick", "call_quick"])
+
+    def test_empty_json_input_and_interrupt(self):
+        self.assertEqual(self.cli(code=2)[0]["reason"], "invalid_prompt")
+        out = io.StringIO()
+        with patch.object(h.STATE, "JSON_MODE", True), patch.object(h.core, "_main", side_effect=KeyboardInterrupt), redirect_stdout(out):
+            with self.assertRaises(SystemExit) as err:
+                h.main(["--json", "question"])
+        self.assertEqual(err.exception.code, 130)
+        self.assertEqual(json.loads(out.getvalue())["type"], "aborted")
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_profile_limits(self):
+        with patch.dict(h.SUBAGENT_DEFS, {"reader": {"tools": ["read"], "max_rounds": 3}}):
+            _, _, tools, rounds = h._resolve_subagent_config("reader", tools=["bash", "read"], max_rounds=50)
+            self.assertEqual((tools, rounds), (["read"], 3))
+
+    def test_worker_respects_server_flags(self):
+        from indiecode.server import _worker_cmd
+        with patch.multiple(h.STATE, NO_EXTENSIONS=True, CHECKPOINTS_ENABLED=False,
+                            ACTIVE_MODEL_OVERRIDE="default-model"):
+            cmd = _worker_cmd(None)
+            self.assertIn("--no-extensions", cmd)
+            self.assertIn("--no-checkpoint", cmd)
+            self.assertIn("--model=default-model", cmd)
+            self.assertIn("--model=explicit", _worker_cmd("explicit"))
+
+    def test_literal_saved_rule_and_argument_shape(self):
+        rule = h.suggested_allow_rule("bash", {"command": "echo [ab]*?"})
+        self.assertTrue(h.permissions._rule_matches(rule, "bash", {"command": "echo [ab]*?"}))
+        self.assertFalse(h.permissions._rule_matches(rule, "bash", {"command": "echo apples"}))
+        for raw in ["null", "[]", "false", '"wrong"']:
+            self.assertFalse(h._execute_one_tool_result("read", raw).ok)
+
+    def test_compaction_pins_request_and_latest_tool(self):
+        messages = [{"role": "system", "content": "system"},
+                    {"role": "user", "content": "objective " * 200},
+                    {"role": "assistant", "content": "old " * 200},
+                    {"role": "assistant", "tool_calls": [{"id": "one", "function": {"name": "read"}}]},
+                    {"role": "tool", "tool_call_id": "one", "content": "large " * 200}]
+        with patch.object(h.STATE, "CONTEXT_TOKENS", 128), patch.object(h.providers, "chat", return_value=("summary", None, "")):
+            result = h.maybe_compact(messages)
+            self.assertEqual(result[-3:], [messages[1], *messages[-2:]])
+            self.assertEqual(h.maybe_compact(messages[:2]), messages[:2])
+
+    def test_codemode_spool_and_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(h.STATE, "SPOOL_DIR", Path(tmp)):
+            caps = h.build_capabilities(reuse_mcp=[])
+            result = h._execute_one_tool_result("codemode", json.dumps({"code": 'return "x"*60000'}), capabilities=caps)
+            self.assertTrue(result.ok, result.text[:100])
+            self.assertIn("full output saved", result.text)
+            self.assertTrue(any(p.stat().st_size > 60000 for p in Path(tmp).iterdir()))
+            start = time.monotonic()
+            script = '# @options: {"timeout": 0.15}\nreturn tools.bash(command="sleep 5")'
+            result = h._execute_one_tool_result("codemode", json.dumps({"code": script}), capabilities=caps)
+            self.assertFalse(result.ok)
+            self.assertIn("timed out", result.text)
+            self.assertLess(time.monotonic() - start, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

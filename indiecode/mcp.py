@@ -18,6 +18,21 @@ from .execution_context import _tool_context
 from . import permissions as _permissions
 from .state import STATE, __version__, _log
 
+_MAX_HTTP_RESPONSE_BYTES = 10 * 1024 * 1024
+
+
+def _deliver_reply(waiter, reply):
+    try:
+        waiter.put_nowait(reply)
+    except queue.Full:
+        pass  # A duplicate reply or EOF can race with an already delivered reply.
+
+
+def _is_response(msg):
+    return (isinstance(msg, dict) and type(msg.get("id")) is int and "method" not in msg
+            and ("result" in msg or "error" in msg))
+
+
 class McpServer:
     """Stdio JSON-RPC client with deadlines, serialized calls, and reconnect.
 
@@ -80,16 +95,17 @@ class McpServer:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if "id" not in msg:
-                    continue  # notification
+                if not _is_response(msg):
+                    continue
                 with self._pending_lock:
                     waiter = self._pending.get(msg.get("id"))
                 if waiter is not None:
-                    waiter.put(msg)
+                    _deliver_reply(waiter, msg)
         except Exception as e:
             error = e
         finally:
             if error is not None and self.proc is proc:
+                self._needs_reconnect = True
                 self._fail_pending(error)
 
     def _fail_pending(self, error):
@@ -97,7 +113,7 @@ class McpServer:
             pending = list(self._pending.values())
             self._pending.clear()
         for waiter in pending:
-            waiter.put(error)
+            _deliver_reply(waiter, error)
 
     def _send(self, msg: dict):
         if self.proc is None or self.proc.poll() is not None:
@@ -226,22 +242,39 @@ class HttpMcpServer(McpServer):
                                      headers=headers)
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             self.session_id = resp.headers.get("Mcp-Session-Id", self.session_id)
-            content_type = resp.headers.get("Content-Type", "")
-            body = resp.read(10 * 1024 * 1024 + 1)
-        if len(body) > 10 * 1024 * 1024:
+            if not expect_response:
+                return {}
+            content_type = resp.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if content_type == "text/event-stream":
+                return self._read_response_event(resp, msg["id"])
+            body = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
+        if len(body) > _MAX_HTTP_RESPONSE_BYTES:
             raise ValueError("MCP HTTP response too large")
-        if not expect_response or not body:
-            return {}
-        if "text/event-stream" in content_type:
-            for line in body.decode("utf-8", "replace").splitlines():
-                if line.startswith("data:"):
-                    data = line[5:].strip()
-                    if data and data != "[DONE]":
-                        parsed = json.loads(data)
-                        if parsed.get("id") == msg.get("id"):
-                            return parsed
-            raise ConnectionError("MCP SSE stream ended without the requested response")
-        return json.loads(body)
+        parsed = json.loads(body) if body else None
+        if not _is_response(parsed) or parsed["id"] != msg["id"]:
+            raise ConnectionError("MCP HTTP reply did not match the request")
+        return parsed
+
+    def _read_response_event(self, resp, request_id):
+        remaining = _MAX_HTTP_RESPONSE_BYTES
+        data_lines = []
+        while True:
+            line = resp.readline(remaining + 1)
+            if not line:
+                raise ConnectionError("MCP SSE stream ended without the requested response")
+            remaining -= len(line)
+            if remaining < 0:
+                raise ValueError("MCP HTTP response too large")
+            line = line.rstrip(b"\r\n")
+            if line.startswith(b"data:"):
+                data_lines.append(line[5:].removeprefix(b" "))
+            elif not line and data_lines:
+                data = b"\n".join(data_lines)
+                data_lines.clear()
+                if data and data != b"[DONE]":
+                    parsed = json.loads(data)
+                    if _is_response(parsed) and parsed["id"] == request_id:
+                        return parsed
 
     def start(self):
         self.session_id = None
@@ -286,7 +319,8 @@ def load_mcp_config(strict: bool = False) -> dict:
             _log("[project mcp.json skipped: project not trusted (use --trust)]")
             continue
         try:
-            cfg = json.loads(path.read_text())
+            from .workflows import extension_bytes
+            cfg = json.loads(extension_bytes(path))
             servers.update(cfg.get("mcpServers", {}))
         except (json.JSONDecodeError, OSError) as e:
             _log(f"[mcp config {path} failed: {e}]")
@@ -308,10 +342,12 @@ def connect_mcp_servers(strict: bool = False) -> list:
         if "command" not in cfg and "url" not in cfg:
             _log(f"[mcp: server {name!r} has no command/url, skipped]")
             continue
+        server = None
         try:
             if "url" in cfg:
                 server = HttpMcpServer(name, cfg["url"], cfg.get("headers"),
-                                       cfg.get("timeout", 60))
+                                       cfg.get("timeout", 60),
+                                       retry_on_error=bool(cfg.get("retry_on_error", False)))
             else:
                 server = McpServer(
                     name, cfg["command"], cfg.get("args"), cfg.get("env"),
@@ -319,25 +355,29 @@ def connect_mcp_servers(strict: bool = False) -> list:
                     retry_on_error=bool(cfg.get("retry_on_error", False)))
             server.start()
             schemas, dispatch = [], {}
+            new_tool_names = {}
             for t in server.list_tools():
                 tname = f"mcp__{_sanitize_tool_name(name)}__{_sanitize_tool_name(t['name'])}"
-                if tname in seen_tool_names:
+                prior = seen_tool_names.get(tname) or new_tool_names.get(tname)
+                if prior:
                     msg = (f"MCP tool name collision: '{tname}' from server '{name}' "
-                           f"(tool '{t['name']}') collides with {seen_tool_names[tname]}")
+                           f"(tool '{t['name']}') collides with {prior}")
                     if strict:
-                        server.stop()
                         raise ValueError(msg)
                     _log(f"[mcp: {msg}; skipped]")
                     continue
-                seen_tool_names[tname] = f"{name}:{t['name']}"
+                new_tool_names[tname] = f"{name}:{t['name']}"
                 schemas.append({"type": "function", "function": {
                     "name": tname,
                     "description": t.get("description", ""),
                     "parameters": t.get("inputSchema", {"type": "object", "properties": {}})}})
                 dispatch[tname] = t["name"]
+            seen_tool_names.update(new_tool_names)
             connected.append((server, schemas, dispatch))
             _log(f"[mcp: connected {name!r} with {len(schemas)} tools]")
         except Exception as e:
+            if server is not None:
+                server.stop()
             _log(f"[mcp: server {name!r} failed: {type(e).__name__}: {e}]")
             if strict:
                 for old_server, _, _ in connected:

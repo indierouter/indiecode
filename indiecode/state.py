@@ -13,7 +13,7 @@ import unicodedata
 from pathlib import Path
 from .execution_context import _NON_SECRET_PLACEHOLDERS
 
-__version__ = "7.1"
+__version__ = "9.0"
 APP_NAME = "indiecode"
 
 MAX_LINES = 2000              # truncation: max lines kept
@@ -30,13 +30,13 @@ OUTPUT_QUEUE_LIMIT = 200       # display chunks may drop; final results stay int
 LOOP_REPEAT_LIMIT = 3          # same tool+args N times -> inject reminder
 REASONING_EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh")
 
-# Pre-seeded provider catalog: known OpenAI-compatible endpoints with
+# Pre-seeded provider catalog: OpenAI-compatible and native endpoints with
 # conventional API-key env vars. User entries in providers.json override
 # same-named builtins; save_providers() never writes builtins back out.
 BUILTIN_PROVIDERS = {
     "openai":     {"base_url": "https://api.openai.com/v1",
                    "api_key_env": "OPENAI_API_KEY"},
-    "anthropic":  {"base_url": "https://api.anthropic.com/v1",
+    "anthropic":  {"base_url": "https://api.anthropic.com/v1", "api": "anthropic",
                    "api_key_env": "ANTHROPIC_API_KEY"},
     "openrouter": {"base_url": "https://openrouter.ai/api/v1",
                    "api_key_env": "OPENROUTER_API_KEY"},
@@ -103,9 +103,21 @@ class AppState:
             self.CWD / ".my-harness" / "skills",
         ]
 
-        self.MAX_TOOL_ROUNDS = int(_env("INDIECODE_MAX_ROUNDS", "HARNESS_MAX_ROUNDS", "60"))
-        self.SUBAGENT_MAX_TOOL_ROUNDS = int(os.environ.get("HARNESS_SUBAGENT_MAX_ROUNDS", "200"))
-        self.CONTEXT_TOKENS = int(_env("INDIECODE_CONTEXT_TOKENS", "HARNESS_CONTEXT_TOKENS", "0"))
+        self.CONFIG_ERRORS = []
+
+        def integer(name, default, minimum=0):
+            try:
+                value = int(_env("INDIECODE_" + name, "HARNESS_" + name, str(default)))
+                if value >= minimum:
+                    return value
+            except ValueError:
+                pass
+            self.CONFIG_ERRORS.append(f"INDIECODE_{name} must be an integer >= {minimum}")
+            return default
+
+        self.MAX_TOOL_ROUNDS = integer("MAX_ROUNDS", 60, 1)
+        self.SUBAGENT_MAX_TOOL_ROUNDS = integer("SUBAGENT_MAX_ROUNDS", 200, 1)
+        self.CONTEXT_TOKENS = integer("CONTEXT_TOKENS", 0)
         self.COMPACTION_RESERVE = 4096
         self.COMPACTION_KEEP_RECENT = 8000
         self.SUBAGENT_CONTEXT_MAX = 8 * 1024
@@ -113,15 +125,22 @@ class AppState:
 
         self.CHECKPOINTS_ENABLED = _env("INDIECODE_CHECKPOINTS", "HARNESS_CHECKPOINTS", "1").lower() not in ("0", "false", "no")
         self.BASH_INHERIT_API_KEYS = _env("INDIECODE_BASH_INHERIT_KEYS", "HARNESS_BASH_INHERIT_KEYS", "0").lower() in ("1", "true", "yes")
-        self.AUTO_GC_DAYS = int(_env("INDIECODE_GC_DAYS", "HARNESS_GC_DAYS", "0"))
+        self.AUTO_GC_DAYS = integer("GC_DAYS", 0)
 
         self.MODE = _env("INDIECODE_MODE", "HARNESS_MODE", "edit")  # plan | edit | yolo
         self.SESSION_TRUST = False
+        self.SESSION_CONFIG_HASH = None
+        self.NO_EXTENSIONS = False
+        self.STRICT_EXTENSIONS = False
+        self.WORKER_MODE = False
         self.JSON_MODE = False
+        self.RPC_SINK = None
         self.SHOW_REASONING = False
         self.REASONING_EFFORT = _env("INDIECODE_EFFORT", "HARNESS_EFFORT", "").lower()
         cm = _env("INDIECODE_CODEMODE", "HARNESS_CODEMODE", "on").lower()
-        self.CODEMODE = cm if cm in ("on", "only", "off") else "on"
+        if cm not in ("on", "only", "off"):
+            self.CONFIG_ERRORS.append("INDIECODE_CODEMODE must be on, only or off")
+        self.CODEMODE = cm
         self.TUI = None
 
         # Provider / usage registries
@@ -129,6 +148,8 @@ class AppState:
         self.USER_PROVIDERS: dict = {}
         self.PROVIDER_OVERRIDE = ""
         self.ACTIVE_PROVIDER = "env"
+        self.ACTIVE_MODEL_OVERRIDE = ""
+        self.DISCOVERED_CAPS: dict = {}
         self._MODELS_CACHE: dict = {}
         self._KEY_CMD_CACHE: dict = {}
         self.MODEL_PRICES_PER_M: dict = {
@@ -178,9 +199,11 @@ STATE = AppState()
 def _redact(text) -> str:
     """Remove configured credentials from diagnostics (skipping placeholder keys)."""
     out = str(text)
-    secrets = [STATE.API_KEY]
+    secrets = [STATE.API_KEY, os.environ.get("INDIECODE_SERVER_API_KEY")]
     if STATE.PROVIDERS:
         secrets.extend(c.get("api_key") for c in STATE.PROVIDERS.values() if isinstance(c, dict))
+        secrets.extend(os.environ.get(c["api_key_env"]) for c in STATE.PROVIDERS.values()
+                       if isinstance(c, dict) and isinstance(c.get("api_key_env"), str))
     if STATE._KEY_CMD_CACHE:
         secrets.extend(STATE._KEY_CMD_CACHE.values())
     for secret in secrets:
@@ -193,7 +216,7 @@ def _redact(text) -> str:
 def _log(msg: str):
     msg = _redact(msg)
     if STATE.JSON_MODE:
-        print(json.dumps({"type": "log", "message": msg}), flush=True)
+        _emit({"type": "log", "message": msg})
     elif STATE.TUI is not None:
         STATE.TUI.event_queue.put(("log", msg))
     else:
@@ -202,7 +225,22 @@ def _log(msg: str):
 
 def _emit(event: dict):
     if STATE.JSON_MODE:
-        print(json.dumps(event), flush=True)
+        # Redact string values before encoding. Replacing bytes in the encoded
+        # JSON could break framing or rewrite structural keys.
+        def clean(value):
+            if isinstance(value, str):
+                return _redact(value)
+            if isinstance(value, dict):
+                return {k: clean(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [clean(v) for v in value]
+            return value
+        # Keep the event discriminator stable even if a key equals "done" or "log".
+        payload = {k: v if k == "type" else clean(v) for k, v in event.items()}
+        if STATE.RPC_SINK is not None:
+            STATE.RPC_SINK(payload)
+        else:
+            print(json.dumps(payload), flush=True)
 
 
 def _color_enabled() -> bool:

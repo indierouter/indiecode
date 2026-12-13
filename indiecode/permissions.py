@@ -9,12 +9,14 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from . import policy
 from .execution_context import _tool_context
 from .state import STATE, _log, sanitize_display_text
 from .tools.common import write_private_json
 from .tools.file_ops import _resolve
 
-READ_ONLY_TOOLS = {"read", "search", "ls", "skill", "todo", "session_info", "codemode"}
+READ_ONLY_TOOLS = {"repo", "read", "search", "ls", "skill", "todo", "session_info", "codemode"}
+POLICY_READ_ONLY_TOOLS = READ_ONLY_TOOLS - {"todo", "codemode"}
 MUTATING_TOOLS = {"write", "edit", "bash", "task", "memory"}
 
 # Deterministic dangerous-command patterns. These cannot be waived by any
@@ -58,14 +60,38 @@ PROTECTED_PROJECT_DIRS = (".git", ".indiecode", ".my-harness", ".github/workflow
 PROTECTED_PROJECT_FILES = (".gitlab-ci.yml",)
 
 
+_permission_error = None
+
+
 def load_permissions() -> dict:
-    """~/.indiecode/permissions.json: {mode, deny: [globs], allow: [globs]}."""
-    if STATE.PERMISSIONS_FILE.is_file():
-        try:
-            return json.loads(STATE.PERMISSIONS_FILE.read_text())
-        except (json.JSONDecodeError, OSError) as e:
-            _log(f"[permissions.json ignored: {e}]")
-    return {}
+    """Validate policy without silently falling back to edit on a broken file."""
+    global _permission_error
+    _permission_error = None
+    try:
+        data = json.loads(STATE.PERMISSIONS_FILE.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        if data.get("mode", "edit") not in ("plan", "edit", "yolo"):
+            raise ValueError("invalid mode")
+        for key in ("allow", "deny"):
+            rules = data.get(key, [])
+            if not isinstance(rules, list) or any(
+                    not isinstance(rule, str) or not rule.strip() for rule in rules):
+                raise ValueError(f"{key} must be a list of non-empty strings")
+        return data
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as exc:
+        _permission_error = f"{STATE.PERMISSIONS_FILE}: {exc}"
+        return {"mode": "plan"}
+
+
+def configuration_error(profile=None):
+    if STATE.MODE not in ("plan", "edit", "yolo"):
+        return "INDIECODE_MODE must be plan, edit or yolo"
+    if _permission_error:
+        return _permission_error
+    return (policy.active_profile() if profile is None else profile).error
 
 
 STATE.PERMISSIONS.clear()
@@ -219,13 +245,17 @@ def add_allow_rule(rule: str):
         _log(f"[could not persist allow rule: {e}]")
 
 
+def _literal_pattern(value):
+    return value.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
+
+
 def suggested_allow_rule(name: str, args: dict) -> str | None:
     """The exact rule an 'always allow' would add for this call."""
     if name == "bash":
-        return f"Bash({str(args.get('command', '')).strip()})"
+        return f"Bash({_literal_pattern(str(args.get('command', '')).strip())})"
     if name in ("write", "edit"):
         try:
-            return f"{name.title()}({_resolve(str(args.get('path', ''))).resolve()})"
+            return f"{name.title()}({_literal_pattern(str(_resolve(str(args.get('path', ''))).resolve()))})"
         except OSError:
             return None
     return None
@@ -233,7 +263,15 @@ def suggested_allow_rule(name: str, args: dict) -> str | None:
 
 def perms_report() -> str:
     mode = STATE.PERMISSIONS.get("mode", STATE.MODE)
-    lines = [f"mode: {mode}", f"rules file: {STATE.PERMISSIONS_FILE}"]
+    profile = policy.active_profile()
+    lines = [f"mode: {mode}", f"rules file: {STATE.PERMISSIONS_FILE}",
+             f"workspace profile: {profile.name} ({profile.environment})"]
+    if profile.error:
+        lines.append(f"policy error: {profile.error}")
+    elif profile.read_only:
+        lines.append("workspace profile is read-only")
+    elif profile.require_grants:
+        lines.append("workspace profile requires expiring grants for writes and shell commands")
     for kind in ("deny", "allow"):
         rules = STATE.PERMISSIONS.get(kind, [])
         lines.append(f"{kind} ({len(rules)}):")
@@ -249,17 +287,38 @@ def perms_report() -> str:
 
 
 def check_permission(name: str, args: dict) -> tuple:
-    """Central permission gate. Returns (decision, reason) where decision is
-    'allow', 'deny', or 'ask'. Precedence: deny > plan > allow > mode defaults."""
+    """Evaluate operator restrictions and record the structural permission decision."""
+    profile = policy.active_profile()
+    decision, reason = _policy_decision(name, args, profile)
+    try:
+        policy.audit("permission", profile=profile, tool=name, decision=decision)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return "deny", f"operator audit is unavailable: {exc}"
+    return decision, reason
+
+
+def _policy_decision(name, args, profile):
     mode = STATE.PERMISSIONS.get("mode", STATE.MODE)
 
-    for rule in STATE.PERMISSIONS.get("deny", []):
+    error = configuration_error(profile)
+    if error or mode not in ("plan", "edit", "yolo"):
+        return "deny", error or "invalid permission mode"
+    for rule in (*STATE.PERMISSIONS.get("deny", []), *profile.deny):
         if _rule_matches(rule, name, args):
             return "deny", f"matches deny rule '{rule}'"
+    if profile.read_only:
+        if name in POLICY_READ_ONLY_TOOLS:
+            return "allow", f"workspace profile {profile.name} (read-only)"
+        return "deny", f"workspace profile {profile.name} is read-only; '{name}' is not allowed"
     if mode == "plan":
         if name in READ_ONLY_TOOLS:
             return "allow", "plan mode (read-only)"
         return "deny", f"plan mode is read-only; '{name}' is not allowed"
+    grant = policy.matching_grant(profile, name, args)
+    if grant is not None:
+        return "allow", f"workspace grant expires at {grant.expires_at.isoformat()}"
+    if profile.require_grants and name not in POLICY_READ_ONLY_TOOLS:
+        return "deny", f"workspace profile {profile.name} requires an active scoped grant for '{name}'"
     for rule in STATE.PERMISSIONS.get("allow", []):
         if _rule_matches(rule, name, args):
             return "allow", f"matches allow rule '{rule}'"
@@ -357,7 +416,7 @@ def project_resource_hashes(cwd: Path) -> dict[str, str]:
     hashes: dict[str, str] = {}
     base = Path(cwd)
     for cfg_dir in (".indiecode", ".my-harness"):
-        for rel in ("mcp.json", "hooks.json"):
+        for rel in ("mcp.json", "hooks.json", "config.json"):
             p = base / cfg_dir / rel
             if p.is_file():
                 try:
@@ -389,6 +448,8 @@ def _trust_entry_expired(entry: dict) -> bool:
 
 
 def is_trusted(cwd: Path) -> bool:
+    if policy.active_profile(getattr(STATE, "POLICY_CWD", None) or cwd).block_extensions:
+        return False
     runtime = _tool_context().get("runtime")
     if runtime is not None and runtime.session_trust:
         return True
@@ -417,6 +478,9 @@ def is_trusted(cwd: Path) -> bool:
 
 def set_trusted(cwd: Path, trusted: bool, ttl_days: float | None = None):
     if trusted:
+        profile = policy.require_valid(getattr(STATE, "POLICY_CWD", None) or cwd)
+        if profile.block_extensions:
+            raise PermissionError(f"workspace profile {profile.name} blocks extensions")
         now = datetime.now(timezone.utc)
         expires = (now + timedelta(days=ttl_days)).isoformat() if ttl_days is not None else None
         STATE.TRUST_STORE[str(cwd)] = {
@@ -449,6 +513,7 @@ def prune_trust_store() -> list[str]:
 def project_resources_present() -> bool:
     cwd = STATE.CWD
     return ((cwd / ".indiecode" / "mcp.json").is_file()
+            or (cwd / ".indiecode" / "config.json").is_file()
             or (cwd / ".indiecode" / "plugins").is_dir()
             or (cwd / ".indiecode" / "hooks.json").is_file()
             or (cwd / ".my-harness" / "mcp.json").is_file()

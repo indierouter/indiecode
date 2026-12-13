@@ -8,6 +8,7 @@ HARNESS = os.environ.get("HARNESS_PY", str(Path(__file__).resolve().parent.paren
 env = dict(os.environ, HARNESS_MODEL="qwen4-35b-a3b-iq8r", TERM="xterm-256color")
 pid, fd = pty.fork()
 if pid == 0:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # simulate a foreground shell
     os.chdir("/tmp")
     os.execvpe("python3", ["python3", HARNESS], env)
 
@@ -73,7 +74,9 @@ pump(2)
 fresh = buf[len(before):]
 results["wheel_down_bottom"] = UP_ARROW not in fresh and b"80" in fresh
 
-os.write(fd, b"\x03\x03")                 # double Ctrl-C quit
+os.write(fd, b"\x03")
+time.sleep(0.2)  # PTY ISIG coalesces simultaneous Ctrl-C signals
+os.write(fd, b"\x03")                 # double Ctrl-C quit
 pump(2)
 results["clean_teardown"] = b"\x1b[?1049l" in buf
 # Alternate Scroll Mode (?1007h) keeps native mouse text selection enabled
@@ -82,7 +85,7 @@ results["mouse_mode_on"] = b"\x1b[?1007h" in buf and b"\x1b[?1000h" not in buf
 results["mouse_mode_off"] = b"\x1b[?1007l" in buf
 try:
     os.kill(pid, signal.SIGKILL)
-except ProcessError:
+except ProcessLookupError:
     pass
 os.waitpid(pid, 0)
 

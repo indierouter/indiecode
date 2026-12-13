@@ -17,8 +17,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from . import anthropic as _anthropic
+from . import provider_relay
 from .state import BUILTIN_PROVIDERS, STATE, _emit, _env, _log, _redact, dim
 from .tools.common import write_private_json
 
@@ -163,21 +166,38 @@ def load_providers(strict: bool = False):
     if f.is_file():
         try:
             data = json.loads(f.read_text())
-            raw = data.get("providers", data) if isinstance(data, dict) else {}
+            raw = data.get("providers", data) if isinstance(data, dict) else None
+            if not isinstance(raw, dict):
+                raise ValueError("providers.json must contain a provider map")
             for name, cfg in raw.items():
-                if isinstance(cfg, dict) and cfg.get("base_url"):
+                if isinstance(cfg, dict) and isinstance(cfg.get("base_url"), str) and cfg["base_url"].strip():
                     user[str(name)] = cfg
-        except (json.JSONDecodeError, OSError) as e:
-            _log(f"[providers.json failed: {e}]")
+                elif strict:
+                    raise ValueError(f"provider '{name}' needs a base_url")
+        except (ValueError, OSError) as e:
             if strict:
                 raise
+            _log(f"[providers.json failed: {e}]")
     merged = {k: dict(v) for k, v in BUILTIN_PROVIDERS.items()}
     merged.update({k: dict(v) for k, v in user.items()})
+    selected = STATE.ACTIVE_MODEL_OVERRIDE
+    env_model = STATE.MODEL
+    if selected and selected == STATE.MODEL:
+        env_model = STATE.PROVIDERS.get("env", {}).get("model") or STATE.MODEL
+        if env_model == selected and selected.startswith("@"):
+            env_model = _env("INDIECODE_MODEL", "HARNESS_MODEL", "Qwen/Qwen4-35B-A3B")
     merged.setdefault("env", {"base_url": STATE.BASE_URL, "api_key": STATE.API_KEY,
-                              "model": STATE.MODEL})
+                              "model": env_model})
     wanted = (STATE.PROVIDER_OVERRIDE or _env("INDIECODE_PROVIDER", "HARNESS_PROVIDER", "")
               or next((n for n, c in merged.items() if c.get("default")), "env"))
+    if selected and selected == STATE.MODEL:
+        if selected.startswith("@"):
+            wanted = selected[1:].partition(":")[0]
+        elif STATE.PROVIDERS and STATE.ACTIVE_PROVIDER in merged:
+            wanted = STATE.ACTIVE_PROVIDER
     if wanted not in merged:
+        if strict:
+            raise ValueError(f"unknown provider '{wanted}'")
         if wanted != "env":
             _log(f"[unknown provider '{wanted}' — falling back to 'env']")
         wanted = "env"
@@ -246,32 +266,47 @@ def provider_endpoint(name: str) -> tuple:
     return cfg["base_url"], key
 
 
-def resolve_model_ref(ref: str | None, _depth: int = 0) -> tuple:
-    """Resolve a model reference to (base_url, api_key, bare_model_id).
-    '@prov:id' -> that provider; '@prov' -> its default model; bare/None ->
-    the active provider and its configured (or global) default model."""
+def select_model(ref: str, resolved_model_id: str | None = None):
+    """Select a model for subsequent turns, including before provider loading."""
+    if ref.startswith("@") and STATE.PROVIDERS:
+        provider, _, model_id = ref[1:].partition(":")
+        set_active_provider(provider)
+        if not model_id and not STATE.PROVIDERS[provider].get("model") and resolved_model_id:
+            ref = f"@{provider}:{resolved_model_id}"
+    STATE.MODEL = STATE.ACTIVE_MODEL_OVERRIDE = ref
+
+
+def _resolve_model_target(ref: str | None) -> tuple[str, str]:
     if not STATE.PROVIDERS:
         load_providers()
-    if ref and ref.startswith("@"):
-        name, _, model_id = ref[1:].partition(":")
-        if name not in STATE.PROVIDERS:
-            raise ValueError(f"unknown provider '@{name}' (see /providers)")
-        base_url, key = provider_endpoint(name)
+    if not ref and STATE.ACTIVE_MODEL_OVERRIDE == STATE.MODEL:
+        ref = STATE.ACTIVE_MODEL_OVERRIDE
+    provider = STATE.ACTIVE_PROVIDER
+    visited = set()
+    while True:
+        model_id = ref
+        if ref and ref.startswith("@"):
+            provider, _, model_id = ref[1:].partition(":")
+        if provider not in STATE.PROVIDERS:
+            raise ValueError(f"unknown provider '@{provider}' (see /providers)")
         if not model_id:
-            model_id = STATE.PROVIDERS[name].get("model") or STATE.MODEL
-        if isinstance(model_id, str) and model_id.startswith("@"):
-            if _depth >= 2:
-                raise ValueError(f"circular model reference '{model_id}'")
-            return resolve_model_ref(model_id, _depth + 1)
-        return base_url, key, model_id
-    base_url, key = provider_endpoint(STATE.ACTIVE_PROVIDER)
-    model_id = (ref or STATE.PROVIDERS[STATE.ACTIVE_PROVIDER].get("model") or STATE.MODEL)
-    if isinstance(model_id, str) and model_id.startswith("@"):
-        if _depth >= 2:
+            model_id = STATE.PROVIDERS[provider].get("model") or STATE.MODEL
+            if model_id == ref == STATE.ACTIVE_MODEL_OVERRIDE:
+                model_id = STATE.PROVIDERS.get("env", {}).get("model")
+        if not model_id:
+            raise ValueError("no model selected; use /models @provider:MODEL")
+        if not model_id.startswith("@"):
+            return provider, model_id
+        if model_id in visited:
             raise ValueError(f"circular model reference '{model_id}'")
-        return resolve_model_ref(model_id, _depth + 1)
-    if not model_id:
-        raise ValueError("no model selected; use /models @provider:MODEL")
+        visited.add(model_id)
+        ref = model_id
+
+
+def resolve_model_ref(ref: str | None) -> tuple:
+    """Resolve a model reference to (base_url, api_key, bare_model_id)."""
+    provider, model_id = _resolve_model_target(ref)
+    base_url, key = provider_endpoint(provider)
     return base_url, key, model_id
 
 
@@ -284,19 +319,33 @@ class UsageStats:
     cost_usd: float = 0.0
     cost_known: bool = False
     lock: object = field(default_factory=threading.Lock, repr=False, compare=False)
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
 
     def add(self, usage: dict, model_id: str):
         prompt = int(usage.get("prompt_tokens") or 0)
         completion = int(usage.get("completion_tokens") or 0)
         total = int(usage.get("total_tokens") or prompt + completion)
+        cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+        cache_read = int(usage.get("cache_read_input_tokens") or 0)
         price = _model_price(model_id)
         with self.lock:
             self.prompt_tokens += prompt
             self.completion_tokens += completion
             self.total_tokens += total
             self.requests += 1
+            self.cache_creation_input_tokens += cache_write
+            self.cache_read_input_tokens += cache_read
             if price is not None:
-                self.cost_usd += prompt / 1e6 * price[0] + completion / 1e6 * price[1]
+                input_price, output_price = price[:2]
+                input_cost = prompt * input_price
+                if cache_write or cache_read:
+                    rates = price[2:] or (input_price * 0.1, input_price * 1.25, input_price * 2)
+                    long_writes = int((usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0)
+                    input_cost = ((prompt - cache_write - cache_read) * input_price
+                                  + cache_read * rates[0] + (cache_write - long_writes) * rates[1]
+                                  + long_writes * rates[2])
+                self.cost_usd += (input_cost + completion * output_price) / 1e6
                 self.cost_known = True
 
     def snapshot(self):
@@ -304,6 +353,8 @@ class UsageStats:
             return {"prompt_tokens": self.prompt_tokens,
                     "completion_tokens": self.completion_tokens,
                     "total_tokens": self.total_tokens, "requests": self.requests,
+                    "cache_creation_input_tokens": self.cache_creation_input_tokens,
+                    "cache_read_input_tokens": self.cache_read_input_tokens,
                     "cost_usd": round(self.cost_usd, 6) if self.cost_known else None}
 
 
@@ -318,10 +369,16 @@ def load_prices(strict: bool = False):
         data = json.loads(f.read_text())
         for model, prices in data.items():
             if isinstance(prices, dict):
-                prices = (prices.get("input"), prices.get("output"))
-            if isinstance(prices, (list, tuple)) and len(prices) == 2:
+                input_price, output_price = float(prices["input"]), float(prices["output"])
+                STATE.MODEL_PRICES_PER_M[model] = (
+                    input_price, output_price,
+                    float(prices.get("cache_read", input_price * 0.1)),
+                    float(prices.get("cache_write_5m", input_price * 1.25)),
+                    float(prices.get("cache_write_1h", input_price * 2)),
+                )
+            elif isinstance(prices, (list, tuple)) and len(prices) == 2:
                 STATE.MODEL_PRICES_PER_M[model] = (float(prices[0]), float(prices[1]))
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as e:
+    except (OSError, ValueError, TypeError, KeyError) as e:
         _log(f"[pricing.json failed: {e}]")
         if strict:
             raise
@@ -378,36 +435,93 @@ class RuntimeState:
     model_capabilities: dict = field(default_factory=dict, compare=False)
     reasoning_effort: str = ""
     session_trust: bool = False
+    api: str = "openai"
+    max_tokens: int = 4096
+    prompt_caching: bool = False
+    prompt_cache_ttl: str = "5m"
 
     @classmethod
     def from_ref(cls, ref=None, abort_evt=None, session=None):
-        base_url, key, model_id = resolve_model_ref(ref)
+        provider, model_id = _resolve_model_target(ref)
+        base_url, key = provider_endpoint(provider)
         usage = session.usage if session is not None and hasattr(session, "usage") else UsageStats()
-        provider = ref[1:].partition(":")[0] if isinstance(ref, str) and ref.startswith("@") else STATE.ACTIVE_PROVIDER
         cfg = STATE.PROVIDERS.get(provider, {})
         effort = STATE.REASONING_EFFORT or str(cfg.get("reasoning_effort") or "")
         trusted = bool(STATE.SESSION_TRUST or getattr(session, "trusted", False))
-        return cls(base_url, key, model_id, abort_evt, usage, session, {},
-                   float(cfg.get("timeout", 600)), dict(cfg.get("capabilities", {})),
-                   effort, trusted)
+        api = _provider_api(cfg)
+        if api == "anthropic":
+            max_tokens = cfg.get("max_tokens", 4096)
+            caching = cfg.get("prompt_caching", False)
+            cache_ttl = cfg.get("prompt_cache_ttl", "5m")
+            if type(max_tokens) is not int or max_tokens <= 0:
+                raise ValueError("Anthropic max_tokens must be a positive integer")
+            if not isinstance(caching, bool) or cache_ttl not in ("5m", "1h"):
+                raise ValueError("Anthropic prompt_caching must be a boolean and prompt_cache_ttl must be '5m' or '1h'")
+        else:
+            max_tokens, caching, cache_ttl = 4096, False, "5m"
+        return cls(base_url, key, model_id, abort_evt, usage, session,
+                   request_timeout=float(cfg.get("timeout", 600)),
+                   model_capabilities=model_capabilities(provider, model_id),
+                   local_state={"provider": provider},
+                   reasoning_effort=effort, session_trust=trusted, api=api,
+                   max_tokens=max_tokens, prompt_caching=caching, prompt_cache_ttl=cache_ttl)
 
 
-def _get_models(base_url: str, api_key: str, timeout: float = 10) -> list:
+def _provider_api(cfg: dict) -> str:
+    api = cfg.get("api", "openai")
+    if api not in ("openai", "anthropic"):
+        raise ValueError(f"unknown provider API {api!r}; use 'openai' or 'anthropic'")
+    return api
+
+
+def model_capabilities(provider, model):
+    cfg = STATE.PROVIDERS.get(provider, {})
+    found = getattr(STATE, "DISCOVERED_CAPS", {}).get((cfg.get("base_url"), model), {})
+    return {**found, **dict(cfg.get("capabilities", {}))}
+
+
+def _get_models(base_url: str, api_key: str, timeout: float = 10, *, api: str = "openai") -> list:
     """GET {base_url}/models -> [(id, context_tokens_or_None)]."""
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/models",
-        headers={"Authorization": f"Bearer {api_key}"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read())
+    url = base_url.rstrip("/") + "/models"
+    headers = _anthropic.headers(api_key) if api == "anthropic" else {"Authorization": f"Bearer {api_key}"}
     out = []
-    for m in data.get("data", []):
-        ctx = m.get("max_model_len") or m.get("context_length")
-        try:
-            ctx = int(ctx) if ctx else None
-        except (TypeError, ValueError):
-            ctx = None
-        out.append((m.get("id", "?"), ctx))
-    return out
+    cursor, seen = None, set()
+    while True:
+        query = "?" + urllib.parse.urlencode({"after_id": cursor}) if cursor else ""
+        if base_url == provider_relay.BASE_URL:
+            conn = provider_relay.WorkerConnection(timeout)
+            try:
+                conn.request("GET", "/v1/models" + query)
+                with conn.getresponse() as resp:
+                    if resp.status != 200:
+                        raise ValueError("provider model discovery failed")
+                    data = json.loads(resp.read())
+            finally:
+                conn.close()
+        else:
+            req = urllib.request.Request(url + query, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read())
+        for m in data.get("data", []):
+            ctx = (m.get("max_input_tokens") if api == "anthropic" else
+                   m.get("max_model_len") or m.get("context_length"))
+            try:
+                ctx = int(ctx) if ctx else None
+            except (TypeError, ValueError):
+                ctx = None
+            if isinstance(m.get("capabilities"), dict):
+                caps = {("vision" if key == "image" else key): value
+                        for key, value in m["capabilities"].items()
+                        if key in ("vision", "image", "tools", "reasoning", "usage", "stream")
+                        and type(value) is bool}
+                STATE.DISCOVERED_CAPS[base_url, m.get("id", "?")] = caps
+            out.append((m.get("id", "?"), ctx))
+        if api != "anthropic" or not data.get("has_more"):
+            return out
+        cursor = data.get("last_id")
+        if not cursor or cursor in seen:
+            raise RuntimeError("Anthropic model listing returned an invalid pagination cursor")
+        seen.add(cursor)
 
 
 def fetch_models_detail(name: str, force: bool = False) -> tuple:
@@ -419,7 +533,9 @@ def fetch_models_detail(name: str, force: bool = False) -> tuple:
     try:
         cfg = STATE.PROVIDERS.get(name, {})
         args = (*provider_endpoint(name),)
-        if cfg.get("timeout"):
+        if _provider_api(cfg) == "anthropic":
+            models = _get_models(*args, timeout=float(cfg.get("timeout", 10)), api="anthropic")
+        elif cfg.get("timeout"):
             models = _get_models(*args, timeout=cfg["timeout"])
         else:
             models = _get_models(*args)
@@ -464,10 +580,11 @@ _HTTP_POOL_MAX_PER_KEY = 4
 class _KeepAliveResponse:
     """Wraps an http.client.HTTPResponse and returns clean keep-alive sockets
     to `_HTTP_POOL` on normal completion, or closes the socket on abort/error."""
-    def __init__(self, pool_key, conn, resp):
+    def __init__(self, pool_key, conn, resp, sock):
         self._key = pool_key
         self._conn = conn
         self._resp = resp
+        self._sock = sock
         self._released = False
         self._aborted = False
         self.status = resp.status
@@ -496,6 +613,11 @@ class _KeepAliveResponse:
 
     def close(self):
         self._aborted = True
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         try:
             self._resp.close()
         except Exception:
@@ -533,6 +655,8 @@ class _KeepAliveResponse:
 
 def _checkout_http_conn(scheme: str, host: str, port: int, timeout: float):
     key = (scheme, host, port)
+    if host == "indiecode-worker.invalid":
+        return key, provider_relay.WorkerConnection(timeout), False
     with _HTTP_POOL_LOCK:
         bucket = _HTTP_POOL.get(key)
         conn = bucket.pop() if bucket else None
@@ -556,12 +680,17 @@ def _post(payload: dict, base_url: str | None = None, api_key: str | None = None
     if base_url is None:
         base_url, api_key = provider_endpoint(STATE.ACTIVE_PROVIDER)
     url = base_url.rstrip("/") + "/chat/completions"
+    return _post_json(payload, url, {"Authorization": f"Bearer {api_key}"}, timeout)
+
+
+def _post_json(payload: dict, url: str, api_headers: dict, timeout: float):
     parsed = urllib.parse.urlsplit(url)
+    body = json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json", **api_headers}
     if (parsed.scheme not in ("http", "https") or not parsed.hostname
-            or os.environ.get("https_proxy") or os.environ.get("http_proxy")):
-        req = urllib.request.Request(
-            url, data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"})
+            or (parsed.hostname != "indiecode-worker.invalid"
+                and (os.environ.get("https_proxy") or os.environ.get("http_proxy")))):
+        req = urllib.request.Request(url, data=body, headers=headers)
         try:
             return urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
@@ -569,24 +698,19 @@ def _post(payload: dict, base_url: str | None = None, api_key: str | None = None
             raise _DetailedHTTPError(url, e.code, e.reason, e.headers, err_body) from None
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    body = json.dumps(payload).encode()
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-        "Connection": "keep-alive",
-        "Content-Length": str(len(body)),
-    }
+    headers.update({"Connection": "keep-alive", "Content-Length": str(len(body))})
     for try_idx in range(2):
         key, conn, reused = _checkout_http_conn(parsed.scheme, parsed.hostname, port, timeout)
         try:
             conn.request("POST", path, body=body, headers=headers)
+            sock = conn.sock
             resp = conn.getresponse()
             if resp.status >= 400:
                 err_body = resp.read()
-                ka = _KeepAliveResponse(key, conn, resp)
+                ka = _KeepAliveResponse(key, conn, resp, sock)
                 ka._release()
                 raise _DetailedHTTPError(url, resp.status, resp.reason, resp.headers, err_body)
-            return _KeepAliveResponse(key, conn, resp)
+            return _KeepAliveResponse(key, conn, resp, sock)
         except urllib.error.HTTPError:
             raise
         except (http.client.HTTPException, ConnectionError, BrokenPipeError, OSError):
@@ -600,16 +724,23 @@ def _post(payload: dict, base_url: str | None = None, api_key: str | None = None
 
 
 def _post_cancellable(payload, base_url, api_key, abort_evt, timeout=600):
-    """Run _post in a helper thread when cancellation is requested so DNS/connect can abort."""
-    if abort_evt is None:
+    def post():
         return (_post(payload, base_url, api_key) if timeout == 600 else
                 _post(payload, base_url, api_key, timeout))
+    return _open_cancellable(post, abort_evt)
+
+
+def _open_cancellable(open_response, abort_evt):
+    """Open a request in a helper thread when cancellation can interrupt DNS/connect."""
+    if abort_evt is None:
+        return open_response()
+    if abort_evt.is_set():
+        raise KeyboardInterrupt
     result = queue.Queue(maxsize=1)
 
     def open_request():
         try:
-            resp = (_post(payload, base_url, api_key) if timeout == 600 else
-                    _post(payload, base_url, api_key, timeout))
+            resp = open_response()
             if abort_evt.is_set():
                 resp.close()
                 return
@@ -633,11 +764,12 @@ def _post_cancellable(payload, base_url, api_key, abort_evt, timeout=600):
 def detect_context_tokens(model_ref: str | None = None) -> int | None:
     """Query a provider for a model's context window and warm _MODELS_CACHE."""
     try:
-        base_url, key, model_id = resolve_model_ref(model_ref)
-        prov = (model_ref[1:].partition(":")[0]
-                if isinstance(model_ref, str) and model_ref.startswith("@")
-                else STATE.ACTIVE_PROVIDER)
-        models = _get_models(base_url, key)
+        prov, model_id = _resolve_model_target(model_ref)
+        base_url, key = provider_endpoint(prov)
+        if _provider_api(STATE.PROVIDERS[prov]) == "anthropic":
+            models = _get_models(base_url, key, api="anthropic")
+        else:
+            models = _get_models(base_url, key)
         if prov in STATE.PROVIDERS and models:
             STATE._MODELS_CACHE[prov] = (time.monotonic(), models)
         for mid, ctx in models:
@@ -720,11 +852,25 @@ def _is_retryable(err: Exception) -> bool:
     return False
 
 
-def chat(messages: list, tools: list | None = None, retries: int = 3,
+def _is_anthropic_retryable(err: Exception) -> bool:
+    if isinstance(err, urllib.error.HTTPError):
+        hint = err.headers.get("x-should-retry") if err.headers else None
+        if hint in ("true", "false"):
+            return hint == "true"
+        if err.code == 409:
+            return True
+    if isinstance(err, ProviderError) and err.error_type == "api_error":
+        return True
+    return _is_retryable(err)
+
+
+def _chat(messages: list, tools: list | None = None, retries: int = 3,
          stream: bool = True, model: str | None = None, abort_evt=None,
          runtime: RuntimeState | None = None):
     if runtime is None:
         runtime = RuntimeState.from_ref(model, abort_evt)
+    if abort_evt is None:
+        abort_evt = runtime.abort_evt
     base_url, api_key, model_id = runtime.base_url, runtime.api_key, runtime.model_id
     caps = runtime.model_capabilities
     if caps.get("stream") is False:
@@ -733,40 +879,36 @@ def chat(messages: list, tools: list | None = None, retries: int = 3,
             isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
            for m in messages) and caps.get("vision") is False:
         raise ValueError(f"model '{model_id}' does not support image input")
-    payload = {"model": model_id, "messages": messages, "stream": stream}
-    if runtime.reasoning_effort and caps.get("reasoning") is not False:
-        payload["reasoning_effort"] = runtime.reasoning_effort
-    if stream and caps.get("usage") is not False:
-        payload["stream_options"] = {"include_usage": True}
-    if tools and caps.get("tools") is not False:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
+    tools = tools if caps.get("tools") is not False else None
+    native = runtime.api == "anthropic"
+    cache_ttl = runtime.prompt_cache_ttl if runtime.prompt_caching else None
+    if native:
+        payload = _anthropic.build_payload(messages, tools, model=model_id, stream=stream,
+                                           max_tokens=runtime.max_tokens, cache_ttl=cache_ttl)
+    else:
+        payload = {"model": model_id, "messages": messages, "stream": stream}
+        if runtime.reasoning_effort and caps.get("reasoning") is not False:
+            payload["reasoning_effort"] = runtime.reasoning_effort
+        if stream and caps.get("usage") is not False:
+            payload["stream_options"] = {"include_usage": True}
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
     prompt_chars = _messages_raw_chars(messages)
     attempt = 0
     usage_fallback_done = False
     effort_fallback_done = False
     while attempt < max(1, retries):
+        output = _StreamOutput(_stream_tui(abort_evt)) if native and stream else None
         try:
+            if native:
+                return _anthropic_chat(payload, runtime, abort_evt, output, cache_ttl, prompt_chars)
             if stream:
                 return _stream_chat(payload, base_url, api_key, abort_evt=abort_evt,
                                     runtime=runtime, prompt_chars=prompt_chars)
             with _post_cancellable(payload, base_url, api_key, abort_evt, runtime.request_timeout) as resp:
-                stop = threading.Event()
-                watcher = None
-                if abort_evt is not None:
-                    watcher = threading.Thread(target=_abort_watcher,
-                                               args=(resp, abort_evt, stop), daemon=True)
-                    watcher.start()
-                try:
+                with _watch_abort(resp, abort_evt):
                     d = json.loads(resp.read())
-                except (OSError, ValueError, AttributeError) as e:
-                    if abort_evt is not None and abort_evt.is_set():
-                        raise KeyboardInterrupt from e
-                    raise
-                finally:
-                    stop.set()
-                if abort_evt is not None and abort_evt.is_set():
-                    raise KeyboardInterrupt
             if d.get("error"):
                 raise ProviderError.from_payload(d["error"], prefix="API error: ")
             _record_usage(runtime, d.get("usage"), prompt_chars=prompt_chars)
@@ -777,6 +919,9 @@ def chat(messages: list, tools: list | None = None, retries: int = 3,
             return (msg.get("content") or "", msg.get("tool_calls") or None,
                     msg.get("reasoning_content") or "")
         except Exception as e:
+            if getattr(e, "_partial_reply", False) or (output and output.written):
+                e._partial_reply = True
+                raise
             err_text = http_error_detail(e)
             if (not usage_fallback_done and stream and "stream_options" in payload
                     and re.search(r"stream_options|include_usage", err_text, re.I)
@@ -791,7 +936,8 @@ def chat(messages: list, tools: list | None = None, retries: int = 3,
                 payload.pop("reasoning_effort", None)
                 _log("[provider rejected reasoning_effort; retrying without it]")
                 continue
-            if attempt >= retries - 1 or not _is_retryable(e):
+            retryable = _is_anthropic_retryable(e) if native else _is_retryable(e)
+            if attempt >= retries - 1 or not retryable or (output and output.written):
                 raise
             wait = (2 ** attempt) + random.uniform(0, 1)
             ra = _retry_after_seconds(e)
@@ -810,6 +956,31 @@ def _stream_error_message(err) -> str:
     if isinstance(err, dict):
         return str(err.get("message") or err)
     return str(err)
+
+
+def _anthropic_chat(payload, runtime, abort_evt, output, cache_ttl, prompt_chars):
+    url = runtime.base_url.rstrip("/") + "/messages"
+    headers = _anthropic.headers(runtime.api_key)
+    if output is not None:
+        headers["Accept"] = "text/event-stream"
+
+    def post():
+        return _post_json(payload, url, headers, runtime.request_timeout)
+
+    with _open_cancellable(post, abort_evt) as resp, _watch_abort(resp, abort_evt):
+        if output is not None:
+            try:
+                reply, usage = _anthropic.read_stream(resp, output.write, ProviderError.from_payload)
+            finally:
+                output.finish()
+        else:
+            data = json.loads(resp.read())
+            if data.get("error"):
+                raise ProviderError.from_payload(data["error"])
+            reply = _anthropic.parse_reply(data.get("content"), data.get("stop_reason"))
+            usage = data.get("usage")
+    _record_usage(runtime, _anthropic.normalize_usage(usage, cache_ttl), prompt_chars=prompt_chars)
+    return reply
 
 
 def _accumulate_chunk(chunk, content_parts, reasoning_parts, tool_calls, usage_sink=None):
@@ -839,9 +1010,54 @@ def _accumulate_chunk(chunk, content_parts, reasoning_parts, tool_calls, usage_s
     return content, rc
 
 
+class _StreamOutput:
+    def __init__(self, tui):
+        self.tui = tui
+        self.wrote_reasoning = False
+        self.written = False
+        self.wrote_stdout = False
+
+    def write(self, content, reasoning):
+        self.written = self.written or bool(content or reasoning)
+        if content and STATE.RPC_SINK is not None:
+            _emit({"type": "content_delta", "text": content})
+            self.written = True
+        if self.tui is not None:
+            if content:
+                self.tui.event_queue.put(("content", content))
+            if reasoning:
+                self.tui.event_queue.put(("reasoning", reasoning))
+            self.written = self.written or bool(content or reasoning)
+        elif not STATE.JSON_MODE:
+            if content:
+                if self.wrote_reasoning:
+                    sys.stdout.write("\n")
+                    self.wrote_reasoning = False
+                sys.stdout.write(content)
+                sys.stdout.flush()
+                self.wrote_stdout = True
+                self.written = True
+            if reasoning and STATE.SHOW_REASONING:
+                sys.stdout.write(dim(reasoning))
+                sys.stdout.flush()
+                self.wrote_reasoning = True
+                self.wrote_stdout = True
+                self.written = True
+
+    def finish(self):
+        if self.wrote_stdout:
+            print()
+
+
+def _stream_tui(abort_evt):
+    tui = STATE.TUI
+    return tui if tui is not None and abort_evt is tui.abort_event else None
+
+
 def _read_stream_plain(resp, content_parts, reasoning_parts, tool_calls, tui=None,
                        abort_evt=None, usage_sink=None):
-    wrote_reasoning = False
+    output = _StreamOutput(tui)
+    finished = False
     for raw in resp:
         if abort_evt is not None and abort_evt.is_set():
             raise KeyboardInterrupt
@@ -849,32 +1065,28 @@ def _read_stream_plain(resp, content_parts, reasoning_parts, tool_calls, tui=Non
         if not line.startswith("data:"):
             continue
         data = line[5:].strip()
+        if not data:
+            continue
         if data == "[DONE]":
+            finished = True
             break
         try:
             chunk = json.loads(data)
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as e:
+            raise RuntimeError("malformed data in provider stream") from e
         content, rc = _accumulate_chunk(chunk, content_parts, reasoning_parts, tool_calls,
                                         usage_sink=usage_sink)
-        if tui is not None:
-            if content:
-                tui.event_queue.put(("content", content))
-            if rc:
-                tui.event_queue.put(("reasoning", rc))
-        else:
-            if content and not STATE.JSON_MODE:
-                if wrote_reasoning:
-                    sys.stdout.write("\n")
-                    wrote_reasoning = False
-                sys.stdout.write(content)
-                sys.stdout.flush()
-            if rc and STATE.SHOW_REASONING and not STATE.JSON_MODE:
-                sys.stdout.write(dim(rc))
-                sys.stdout.flush()
-                wrote_reasoning = True
-    if tui is None and not STATE.JSON_MODE and (content_parts or wrote_reasoning):
-        print()
+        choices = chunk.get("choices") or []
+        if choices and choices[0].get("finish_reason"):
+            finished = True
+        output.write(content, rc)
+    output.finish()
+    if abort_evt is not None and abort_evt.is_set():
+        raise KeyboardInterrupt
+    if not finished:
+        if content_parts or reasoning_parts or tool_calls:
+            raise RuntimeError("incomplete provider stream: missing completion marker")
+        raise RuntimeError("empty stream response (connection dropped or server error)")
 
 
 def _abort_watcher(resp, abort_evt, stop_evt):
@@ -887,22 +1099,35 @@ def _abort_watcher(resp, abort_evt, stop_evt):
             return
 
 
-def _read_stream_tui(resp, content_parts, reasoning_parts, tool_calls, tui, usage_sink=None):
+@contextmanager
+def _watch_abort(resp, abort_evt):
+    if abort_evt is None:
+        yield
+        return
     stop = threading.Event()
-    watcher = threading.Thread(target=_abort_watcher,
-                               args=(resp, tui.abort_event, stop), daemon=True)
-    watcher.start()
+    threading.Thread(target=_abort_watcher, args=(resp, abort_evt, stop), daemon=True).start()
     try:
-        _read_stream_plain(resp, content_parts, reasoning_parts, tool_calls,
-                           tui=tui, abort_evt=tui.abort_event, usage_sink=usage_sink)
-    except (OSError, ValueError, AttributeError) as e:
-        if tui.abort_event.is_set():
+        yield
+    except Exception as e:
+        if abort_evt.is_set():
             raise KeyboardInterrupt from e
         raise
     finally:
         stop.set()
-    if tui.abort_event.is_set():
+    if abort_evt.is_set():
         raise KeyboardInterrupt
+
+
+def _read_stream_cancellable(resp, content_parts, reasoning_parts, tool_calls,
+                             abort_evt, tui=None, usage_sink=None):
+    with _watch_abort(resp, abort_evt):
+        _read_stream_plain(resp, content_parts, reasoning_parts, tool_calls,
+                           tui=tui, abort_evt=abort_evt, usage_sink=usage_sink)
+
+
+def _read_stream_tui(resp, content_parts, reasoning_parts, tool_calls, tui, usage_sink=None):
+    _read_stream_cancellable(resp, content_parts, reasoning_parts, tool_calls,
+                             tui.abort_event, tui=tui, usage_sink=usage_sink)
 
 
 def _stream_chat(payload: dict, base_url: str | None = None,
@@ -910,20 +1135,25 @@ def _stream_chat(payload: dict, base_url: str | None = None,
                  prompt_chars: int = 0):
     if runtime is None:
         runtime = RuntimeState(base_url or "", api_key or "", payload.get("model", ""))
+    if abort_evt is None:
+        abort_evt = runtime.abort_evt
     base_url = runtime.base_url if base_url is None else base_url
     api_key = runtime.api_key if api_key is None else api_key
     content_parts, reasoning_parts = [], []
     tool_calls, usage_sink = {}, []
-    tui = STATE.TUI
-    if tui is not None and abort_evt is not None and abort_evt is not tui.abort_event:
-        tui = None
-    with _post_cancellable(payload, base_url, api_key, abort_evt, runtime.request_timeout) as resp:
-        if tui is not None:
-            _read_stream_tui(resp, content_parts, reasoning_parts, tool_calls, tui,
-                             usage_sink=usage_sink)
-        else:
-            _read_stream_plain(resp, content_parts, reasoning_parts, tool_calls,
-                               abort_evt=abort_evt, usage_sink=usage_sink)
+    tui = _stream_tui(abort_evt)
+    try:
+        with _post_cancellable(payload, base_url, api_key, abort_evt, runtime.request_timeout) as resp:
+            if tui is not None:
+                _read_stream_tui(resp, content_parts, reasoning_parts, tool_calls, tui,
+                                 usage_sink=usage_sink)
+            else:
+                _read_stream_cancellable(resp, content_parts, reasoning_parts, tool_calls,
+                                         abort_evt, usage_sink=usage_sink)
+    except Exception as exc:
+        if content_parts or reasoning_parts or tool_calls:
+            exc._partial_reply = True
+        raise
     tcs = [
         {"id": v["id"] or f"call_{i}", "type": "function",
          "function": {"name": v["name"], "arguments": v["arguments"]}}
@@ -936,12 +1166,41 @@ def _stream_chat(payload: dict, base_url: str | None = None,
     return "".join(content_parts), tcs or None, "".join(reasoning_parts)
 
 
+def chat(messages: list, tools: list | None = None, retries: int = 3,
+         stream: bool = True, model: str | None = None, abort_evt=None,
+         runtime: RuntimeState | None = None):
+    from .workflows import BudgetError, check_budget
+    runtime = runtime or RuntimeState.from_ref(model, abort_evt)
+    from .models import record
+    fallback = getattr(STATE, "FALLBACK_MODEL", None)
+    for attempt in range(2):
+        check_budget(runtime.model_id)
+        before = runtime.usage.snapshot()
+        started = time.monotonic()
+        try:
+            result = _chat(messages, tools, retries, stream, model, abort_evt, runtime)
+        except Exception as exc:
+            record(runtime, before, time.monotonic() - started, False)
+            if (not fallback or attempt or getattr(exc, "_partial_reply", False)
+                    or not _is_retryable(exc) or runtime.usage.snapshot() != before):
+                raise
+            _log(f"[provider unavailable, switching this request to {fallback}]")
+            runtime = RuntimeState.from_ref(fallback, abort_evt or runtime.abort_evt, session=runtime.session)
+            continue
+        record(runtime, before, time.monotonic() - started, True)
+        if any(getattr(STATE, "BUDGET", ())) and runtime.usage.snapshot()["total_tokens"] <= before["total_tokens"]:
+            STATE.BUDGET_FAILURE = "provider omitted usage, cannot continue a metered run"
+            raise BudgetError(STATE.BUDGET_FAILURE)
+        check_budget(runtime.model_id, after=True)
+        return result
+
+
 __all__ = [
     n for n in globals()
     if not n.startswith("__") and n not in {
         "http", "io", "json", "os", "queue", "random", "re", "shlex", "socket",
         "ssl", "subprocess", "sys", "threading", "time", "urllib",
-        "ThreadPoolExecutor", "dataclass", "field", "Path",
+        "ThreadPoolExecutor", "contextmanager", "dataclass", "field", "Path", "_anthropic",
         "STATE", "_emit", "_env", "_log", "_redact", "dim", "write_private_json",
     }
 ]

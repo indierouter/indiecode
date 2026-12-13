@@ -1,0 +1,9 @@
+include LICENSE README.md CHANGELOG.md ic harness.py server.py sdk.py Dockerfile docker-compose.yml .dockerignore
+recursive-include indiecode *.py
+recursive-include docs *.md
+recursive-include tests *.py *.sh
+recursive-include examples *.py *.md *.json
+recursive-include k8s *.yaml
+recursive-include tools *.py
+recursive-include editors *.md *.json *.js *.lua
+recursive-include examples *.service *.timer

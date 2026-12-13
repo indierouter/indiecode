@@ -1,31 +1,38 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: indiecode-fix-tests
+  name: indiecode-review
 spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
   template:
     spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
       containers:
-      - name: indiecode
-        image: indiecode:latest
+      - name: client
+        image: indiecode:9.0
         command: ["python3", "/opt/indiecode/sdk.py"]
         args:
-        - "Fix the failing tests"
+        - "Review the test failures and propose a fix"
         - "--server"
         - "http://indiecode:8080"
+        - "--mode"
+        - "plan"
         - "--cwd"
         - "/work/repo"
         env:
-        - name: INDIECODE_API_KEY
+        - name: INDIECODE_SERVER_API_KEY
           valueFrom:
             secretKeyRef:
               name: indiecode-secrets
-              key: api-key
-        volumeMounts:
-        - name: work
-          mountPath: /work
-      volumes:
-      - name: work
-        emptyDir: {}
-      restartPolicy: Never
-  backoffLimit: 3
+              key: client-key
+        securityContext:
+          runAsUser: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+          seccompProfile:
+            type: RuntimeDefault

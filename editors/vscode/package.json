@@ -1,0 +1,39 @@
+{
+  "name": "indiecode-local",
+  "displayName": "Indiecode Local",
+  "description": "Use a local Indiecode RPC session from Visual Studio Code.",
+  "version": "0.1.0",
+  "publisher": "indiecode",
+  "license": "MIT",
+  "engines": { "vscode": "^1.85.0" },
+  "main": "./extension.js",
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": { "supported": false }
+  },
+  "contributes": {
+    "commands": [
+      { "command": "indiecode.prompt", "title": "Indiecode: Prompt" },
+      { "command": "indiecode.selection", "title": "Indiecode: Prompt with Selection" },
+      { "command": "indiecode.steer", "title": "Indiecode: Steer Current Turn" },
+      { "command": "indiecode.abort", "title": "Indiecode: Abort Current Turn" },
+      { "command": "indiecode.status", "title": "Indiecode: Session Status" },
+      { "command": "indiecode.resume", "title": "Indiecode: Resume Session" },
+      { "command": "indiecode.reset", "title": "Indiecode: Close Session" }
+    ],
+    "configuration": {
+      "title": "Indiecode",
+      "properties": {
+        "indiecode.executable": {
+          "type": "string", "default": "ic", "scope": "machine",
+          "description": "Indiecode executable name on PATH or its absolute path."
+        },
+        "indiecode.plan": {
+          "type": "boolean", "default": true, "scope": "machine",
+          "description": "Start editor sessions with read-only agent tools."
+        }
+      }
+    }
+  }
+}

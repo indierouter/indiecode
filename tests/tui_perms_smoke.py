@@ -43,12 +43,21 @@ got_overlay = wait_for(b"[a]lways", 90)
 marks = {"overlay_with_always": got_overlay}
 if got_overlay:
     os.write(fd, b"a")  # always allow
-    marks["rule_saved"] = wait_for(b"allow rule saved", 30)
+    # Trigger a complete frame so unchanged spaces cannot fragment the message.
+    pump(0.8)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    os.write(fd, b"\x1b[<65;1;1M")
+    marks["rule_saved"] = wait_for(b"allow rule saved", 6)
 # wait for the turn to finish, then /perms
 pump(5)
 os.write(fd, b"/perms\r")
 pump(2)
-marks["perms_shows_rule"] = b"Bash(sudo -n echo perms-ok)" in buf
+# The diff renderer may split the rule across cursor moves. Check a full repaint.
+mark = len(buf)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 38, 120, 0, 0))
+os.write(fd, b"\x1b[<65;1;1M")
+pump(1)
+marks["perms_shows_rule"] = b"Bash(sudo -n echo perms-ok)" in buf[mark:]
 os.write(fd, b"/quit\r")
 pump(1)
 try:
