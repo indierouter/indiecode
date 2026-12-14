@@ -338,14 +338,16 @@ class UsageStats:
             self.cache_read_input_tokens += cache_read
             if price is not None:
                 input_price, output_price = price[:2]
-                input_cost = prompt * input_price
+                input_cost = max(0, prompt) * input_price
                 if cache_write or cache_read:
                     rates = price[2:] or (input_price * 0.1, input_price * 1.25, input_price * 2)
-                    long_writes = int((usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0)
-                    input_cost = ((prompt - cache_write - cache_read) * input_price
-                                  + cache_read * rates[0] + (cache_write - long_writes) * rates[1]
+                    long_writes = max(0, int((usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0))
+                    uncached = max(0, prompt - cache_write - cache_read)
+                    short_writes = max(0, cache_write - long_writes)
+                    input_cost = (uncached * input_price
+                                  + max(0, cache_read) * rates[0] + short_writes * rates[1]
                                   + long_writes * rates[2])
-                self.cost_usd += (input_cost + completion * output_price) / 1e6
+                self.cost_usd += (input_cost + max(0, completion) * output_price) / 1e6
                 self.cost_known = True
 
     def snapshot(self):
@@ -486,7 +488,7 @@ def _get_models(base_url: str, api_key: str, timeout: float = 10, *, api: str = 
     headers = _anthropic.headers(api_key) if api == "anthropic" else {"Authorization": f"Bearer {api_key}"}
     out = []
     cursor, seen = None, set()
-    while True:
+    for _ in range(100):
         query = "?" + urllib.parse.urlencode({"after_id": cursor}) if cursor else ""
         if base_url == provider_relay.BASE_URL:
             conn = provider_relay.WorkerConnection(timeout)
@@ -522,6 +524,7 @@ def _get_models(base_url: str, api_key: str, timeout: float = 10, *, api: str = 
         if not cursor or cursor in seen:
             raise RuntimeError("Anthropic model listing returned an invalid pagination cursor")
         seen.add(cursor)
+    raise RuntimeError("Anthropic model listing exceeded maximum pagination limit")
 
 
 def fetch_models_detail(name: str, force: bool = False) -> tuple:
@@ -689,7 +692,8 @@ def _post_json(payload: dict, url: str, api_headers: dict, timeout: float):
     headers = {"Content-Type": "application/json", **api_headers}
     if (parsed.scheme not in ("http", "https") or not parsed.hostname
             or (parsed.hostname != "indiecode-worker.invalid"
-                and (os.environ.get("https_proxy") or os.environ.get("http_proxy")))):
+                and any(os.environ.get(v) for v in (
+                    "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")))):
         req = urllib.request.Request(url, data=body, headers=headers)
         try:
             return urllib.request.urlopen(req, timeout=timeout)
@@ -1058,29 +1062,31 @@ def _read_stream_plain(resp, content_parts, reasoning_parts, tool_calls, tui=Non
                        abort_evt=None, usage_sink=None):
     output = _StreamOutput(tui)
     finished = False
-    for raw in resp:
-        if abort_evt is not None and abort_evt.is_set():
-            raise KeyboardInterrupt
-        line = raw.decode("utf-8", "replace").strip()
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if not data:
-            continue
-        if data == "[DONE]":
-            finished = True
-            break
-        try:
-            chunk = json.loads(data)
-        except json.JSONDecodeError as e:
-            raise RuntimeError("malformed data in provider stream") from e
-        content, rc = _accumulate_chunk(chunk, content_parts, reasoning_parts, tool_calls,
-                                        usage_sink=usage_sink)
-        choices = chunk.get("choices") or []
-        if choices and choices[0].get("finish_reason"):
-            finished = True
-        output.write(content, rc)
-    output.finish()
+    try:
+        for raw in resp:
+            if abort_evt is not None and abort_evt.is_set():
+                raise KeyboardInterrupt
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data:
+                continue
+            if data == "[DONE]":
+                finished = True
+                break
+            try:
+                chunk = json.loads(data)
+            except json.JSONDecodeError as e:
+                raise RuntimeError("malformed data in provider stream") from e
+            content, rc = _accumulate_chunk(chunk, content_parts, reasoning_parts, tool_calls,
+                                            usage_sink=usage_sink)
+            choices = chunk.get("choices") or []
+            if choices and choices[0].get("finish_reason"):
+                finished = True
+            output.write(content, rc)
+    finally:
+        output.finish()
     if abort_evt is not None and abort_evt.is_set():
         raise KeyboardInterrupt
     if not finished:
@@ -1181,9 +1187,12 @@ def chat(messages: list, tools: list | None = None, retries: int = 3,
             result = _chat(messages, tools, retries, stream, model, abort_evt, runtime)
         except Exception as exc:
             record(runtime, before, time.monotonic() - started, False)
+            retryable = _is_anthropic_retryable(exc) if runtime.api == "anthropic" else _is_retryable(exc)
             if (not fallback or attempt or getattr(exc, "_partial_reply", False)
-                    or not _is_retryable(exc) or runtime.usage.snapshot() != before):
+                    or not retryable or runtime.usage.snapshot() != before):
                 raise
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
             _log(f"[provider unavailable, switching this request to {fallback}]")
             runtime = RuntimeState.from_ref(fallback, abort_evt or runtime.abort_evt, session=runtime.session)
             continue

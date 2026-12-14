@@ -10,7 +10,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 
 _MAX_HEADER = 8192
@@ -39,6 +41,23 @@ _POSITION_ACTIONS = {"definition", "type-definition", "references", "hover", "re
 
 class LSPError(Exception):
     """The language server could not complete the request."""
+
+
+def _canonical_uri(uri):
+    if not isinstance(uri, str):
+        return None
+    parts = urlsplit(uri)
+    if parts.scheme.lower() != "file" or not parts.path:
+        return uri
+    if parts.netloc and parts.netloc.lower() != "localhost":
+        return uri
+    path_str = unquote(parts.path)
+    if os.name == "nt" and len(path_str) >= 3 and path_str[0] == "/" and path_str[2] == ":":
+        path_str = path_str[1:]
+    try:
+        return Path(path_str).resolve().as_uri()
+    except (OSError, ValueError):
+        return uri
 
 
 def _read_frames(pipe):
@@ -85,8 +104,9 @@ class _Client:
             command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=0, start_new_session=os.name == "posix",
         )
-        self.incoming = queue.Queue(8)
-        self.outgoing = queue.Queue(1)
+        self.incoming = queue.Queue(512)
+        self.outgoing = queue.Queue(64)
+        self.buffered = deque()
         self.stopping = threading.Event()
         self.deadline = 0.0
         self.sequence = 0
@@ -139,17 +159,40 @@ class _Client:
             raise LSPError("Language server request timed out")
         return time_left
 
+    def _drain_notifications(self):
+        while len(self.buffered) < 512:
+            try:
+                message = self.incoming.get_nowait()
+            except queue.Empty:
+                return
+            if not isinstance(message, Exception) and "id" not in message and "method" in message:
+                self._handle_server_message(message)
+            else:
+                self.buffered.append(message)
+
     def _send(self, **message):
         body = json.dumps({"jsonrpc": "2.0", **message}).encode("utf-8")
         if len(body) > _MAX_FRAME:
             raise LSPError("Language server request exceeds the size limit")
         frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
         sent = queue.Queue(1)
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise LSPError("Language server write timed out")
         try:
-            self.outgoing.put((frame, sent), timeout=self._time_left())
-            error = sent.get(timeout=self._time_left())
-        except (queue.Empty, queue.Full) as exc:
+            self.outgoing.put((frame, sent), timeout=remaining)
+        except queue.Full as exc:
             raise LSPError("Language server write timed out") from exc
+        while True:
+            self._drain_notifications()
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise LSPError("Language server write timed out")
+            try:
+                error = sent.get(timeout=min(0.02, remaining))
+                break
+            except queue.Empty:
+                continue
         if error is not None:
             raise LSPError(f"Language server write failed: {error}") from error
 
@@ -160,10 +203,13 @@ class _Client:
             self._send(method=method, params=params)
 
     def _receive(self):
-        try:
-            message = self.incoming.get(timeout=self._time_left())
-        except queue.Empty as exc:
-            raise LSPError("Language server request timed out") from exc
+        if self.buffered:
+            message = self.buffered.popleft()
+        else:
+            try:
+                message = self.incoming.get(timeout=self._time_left())
+            except queue.Empty as exc:
+                raise LSPError("Language server request timed out") from exc
         if isinstance(message, Exception):
             raise LSPError(str(message)) from message
         return message
@@ -174,7 +220,9 @@ class _Client:
         if not isinstance(params, dict):
             params = {}
         if "id" not in message:
-            if method == "textDocument/publishDiagnostics" and params.get("uri") == self.uri:
+            if (method == "textDocument/publishDiagnostics"
+                    and self.uri is not None
+                    and _canonical_uri(params.get("uri")) == _canonical_uri(self.uri)):
                 version = params.get("version")
                 if version in (None, 1) and isinstance(params.get("diagnostics"), list):
                     self.diagnostics = params["diagnostics"]
@@ -184,7 +232,7 @@ class _Client:
             result = [None] * len(items) if isinstance(items, list) else []
         elif method == "workspace/workspaceFolders":
             result = self.workspace_folders()
-        elif method == "window/workDoneProgress/create":
+        elif method in ("window/workDoneProgress/create", "client/registerCapability"):
             result = None
         elif method == "workspace/applyEdit":
             result = {"applied": False, "failureReason": "indiecode LSP queries only preview edits"}
@@ -228,7 +276,9 @@ class _Client:
                               "workspaceEdit": {"documentChanges": True}},
                 "textDocument": {"definition": {"linkSupport": True},
                                  "typeDefinition": {"linkSupport": True},
-                                 "documentSymbol": {"hierarchicalDocumentSymbolSupport": True}},
+                                 "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
+                                 "publishDiagnostics": {},
+                                 "diagnostic": {}},
             },
         })
         if not isinstance(result, dict) or not isinstance(result.get("capabilities"), dict):
@@ -257,33 +307,43 @@ class _Client:
         return {"kind": "full", "items": self.diagnostics}
 
     def close(self):
-        if self.initialized and self.process.poll() is None:
-            self.deadline = time.monotonic() + 0.5
-            try:
-                if self.uri:
-                    self.notify("textDocument/didClose", {"textDocument": {"uri": self.uri}})
-                self.request("shutdown")
-                self.notify("exit")
-                self.process.wait(timeout=self._time_left())
-            except (LSPError, OSError, subprocess.TimeoutExpired):
-                pass
-        self.stopping.set()
-        if os.name == "posix":
-            # The server can leave child processes holding the stdio pipes open.
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        elif self.process.poll() is None:
-            self.process.kill()
         try:
-            self.process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
-        self.read_thread.join(timeout=0.1)
-        self.write_thread.join(timeout=0.1)
-        self.process.stdin.close()
-        self.process.stdout.close()
+            if self.initialized and self.process.poll() is None:
+                self.deadline = time.monotonic() + 0.5
+                try:
+                    if self.uri:
+                        self.notify("textDocument/didClose", {"textDocument": {"uri": self.uri}})
+                    self.request("shutdown")
+                    self.notify("exit")
+                    self.process.wait(timeout=self._time_left())
+                except (LSPError, OSError, subprocess.TimeoutExpired):
+                    pass
+            self.stopping.set()
+            if self.process.poll() is None:
+                if os.name == "posix":
+                    # The server can leave child processes holding the stdio pipes open.
+                    try:
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                else:
+                    try:
+                        self.process.kill()
+                    except OSError:
+                        pass
+            try:
+                self.process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            self.read_thread.join(timeout=0.1)
+            self.write_thread.join(timeout=0.1)
+        finally:
+            for pipe in (self.process.stdin, self.process.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except (OSError, ValueError):
+                        pass
 
 
 def _position(source, line, column, encoding):

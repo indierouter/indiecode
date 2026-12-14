@@ -7,7 +7,8 @@ import signal
 import subprocess
 import time
 
-from .state import STATE, _emit, _redact, sanitize_display_text
+from . import policy
+from .state import BUILTIN_PROVIDERS, STATE, _emit, sanitize_display_text
 
 MAX_OUTPUT = 2 * 1024 * 1024
 
@@ -40,13 +41,33 @@ def probe_options(parser, *, limit=False):
                             help="maximum records in the report (default 20)")
 
 
-def run_probe(argv, timeout, *, allowed=(0,), env=None, cwd=None):
+def _probe_env(env=None):
+    launch_env = dict(os.environ)
+    launch_env.pop("INDIECODE_SERVER_API_KEY", None)
+    launch_env.pop("INDIECODE_WORKER_PROMPT", None)
+    if not STATE.BASH_INHERIT_API_KEYS:
+        strip_vars = {"INDIECODE_API_KEY", "HARNESS_API_KEY"}
+        for catalog in (BUILTIN_PROVIDERS, STATE.PROVIDERS):
+            for cfg in catalog.values():
+                if isinstance(cfg, dict) and isinstance(cfg.get("api_key_env"), str) and cfg["api_key_env"]:
+                    strip_vars.add(cfg["api_key_env"])
+        for key in strip_vars:
+            launch_env.pop(key, None)
+    launch_env.update(LC_ALL="C", TERM="dumb", NO_COLOR="1")
+    if env:
+        for key, value in env.items():
+            if value is None:
+                launch_env.pop(key, None)
+            else:
+                launch_env[key] = value
+    return launch_env
+
+
+def run_probe(argv, timeout, *, allowed=(0,), env=None, cwd=None, include_stderr=False):
     """Run an argv vector with a shared byte cap and a wall-clock deadline."""
     if os.name != "posix":
         raise ProbeError("external diagnostic commands require a POSIX host", "unavailable")
-    launch_env = dict(os.environ, LC_ALL="C", TERM="dumb", NO_COLOR="1")
-    if env:
-        launch_env.update(env)
+    launch_env = _probe_env(env)
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, cwd=cwd, env=launch_env,
@@ -78,8 +99,11 @@ def run_probe(argv, timeout, *, allowed=(0,), env=None, cwd=None):
     except BaseException:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
         proc.wait()
         raise
     finally:
@@ -88,7 +112,10 @@ def run_probe(argv, timeout, *, allowed=(0,), env=None, cwd=None):
     if code not in allowed:
         detail = stderr.decode("utf-8", "replace").strip()[:500]
         raise ProbeError(f"{argv[0]} exited with status {code}" + (f": {detail}" if detail else ""))
-    return stdout.decode("utf-8", "replace"), code
+    stdout_text = stdout.decode("utf-8", "replace")
+    if include_stderr:
+        return stdout_text, stderr.decode("utf-8", "replace"), code
+    return stdout_text, code
 
 
 def json_probe(argv, timeout, **options):
@@ -112,29 +139,92 @@ def json_lines(stdout, program):
 def check(name, collect):
     try:
         data = collect()
-    except (ProbeError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+    except (ProbeError, OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
         status = exc.status if isinstance(exc, ProbeError) else "error"
         return {"name": name, "status": status, "detail": str(exc)}
     return {"name": name, "status": "ok", "data": data}
 
 
+def _filter_strings(value, *, filter_keys=False):
+    if isinstance(value, str):
+        return policy.filter_output(value)
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    root = {} if isinstance(value, dict) else []
+    stack = [(value, root, filter_keys)]
+    while stack:
+        src, dst, keys = stack.pop()
+        if isinstance(src, dict):
+            for key, item in src.items():
+                out_key = policy.filter_output(key) if keys and isinstance(key, str) else key
+                if isinstance(item, str):
+                    dst[out_key] = policy.filter_output(item)
+                elif isinstance(item, dict):
+                    child = {}
+                    dst[out_key] = child
+                    stack.append((item, child, keys))
+                elif isinstance(item, (list, tuple)):
+                    child = []
+                    dst[out_key] = child
+                    stack.append((item, child, keys))
+                else:
+                    dst[out_key] = item
+        else:
+            for item in src:
+                if isinstance(item, str):
+                    dst.append(policy.filter_output(item))
+                elif isinstance(item, dict):
+                    child = {}
+                    dst.append(child)
+                    stack.append((item, child, keys))
+                elif isinstance(item, (list, tuple)):
+                    child = []
+                    dst.append(child)
+                    stack.append((item, child, keys))
+                else:
+                    dst.append(item)
+    return root
+
+
+def _filter_report(report):
+    if not isinstance(report, dict):
+        return _filter_strings(report)
+    cleaned = {}
+    for key, value in report.items():
+        if key == "checks" and isinstance(value, list):
+            cleaned[key] = [
+                {
+                    ck: (cv if ck == "status" else _filter_strings(cv, filter_keys=(ck == "data")))
+                    for ck, cv in item.items()
+                }
+                if isinstance(item, dict) else _filter_strings(item)
+                for item in value
+            ]
+        elif key == "ok":
+            cleaned[key] = value
+        else:
+            cleaned[key] = _filter_strings(value, filter_keys=False)
+    return cleaned
+
+
 def render(report, as_json):
     STATE.JSON_MODE = as_json
+    cleaned = _filter_report(report)
     if as_json:
-        _emit(report)
+        _emit(cleaned)
         return
-    target = report["target"]
+    target = cleaned["target"]
     if isinstance(target, dict):
         target = " ".join(f"{name}={value}" for name, value in target.items())
-    print(sanitize_display_text(_redact(f"{report['command']} ({target})")))
-    for result in report["checks"]:
-        print(sanitize_display_text(_redact(f"{result['name']} [{result['status']}]")))
+    print(sanitize_display_text(policy.filter_output(f"{cleaned['command']} ({target})")))
+    for result in cleaned["checks"]:
+        print(sanitize_display_text(policy.filter_output(f"{result['name']} [{result['status']}]")))
         if "detail" in result:
-            print("  " + sanitize_display_text(_redact(result["detail"])))
+            print("  " + sanitize_display_text(result["detail"]))
         if "data" in result:
             data = json.dumps(result["data"], ensure_ascii=True, indent=2)
-            for line in _redact(data).splitlines():
-                print("  " + line)
+            for line in policy.filter_output(data).splitlines():
+                print("  " + sanitize_display_text(line))
 
 
 def report_checks(command, checks, as_json, *, target, partial=False):

@@ -35,6 +35,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -60,7 +61,7 @@ if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 import indiecode as h
 from indiecode import docker_git, providers
-from indiecode.sandbox import DockerSandbox, SandboxError, WORKER_HOME, WORKSPACE, load_sandbox
+from indiecode.sandbox import DockerSandbox, SandboxError, WORKER_HOME, WORKSPACE, _SESSION_STEM, load_sandbox
 from indiecode.tools.common import ensure_private_directory
 from indiecode.tools.file_ops import _open_regular
 
@@ -473,6 +474,9 @@ def _run_worker(run: Run):
     checkpoint = None
     container = None
     setup = None
+    initial_session_id = run.session_id
+    session_saved = False
+    session_mismatch = False
     try:
         if Path(run.cwd).resolve(strict=True) != Path(run.cwd):
             raise ValueError("working directory changed before the run started")
@@ -528,13 +532,26 @@ def _run_worker(run: Run):
         for event in _worker_events(proc.stdout):
             etype = event.get("type")
             with run._lock:
-                if etype == "session" and event.get("session_id"):
-                    run.session_id = event["session_id"]
+                if etype == "session":
+                    sid = event.get("session_id")
+                    if run.session_id is None:
+                        if isinstance(sid, str) and _SESSION_STEM.fullmatch(sid):
+                            run.session_id = sid
+                    elif sid != run.session_id:
+                        session_mismatch = True
                 elif etype == "usage":
-                    run.tokens_used = event.get("total_tokens", run.tokens_used)
+                    tokens = event.get("total_tokens")
+                    if type(tokens) is int and tokens >= 0:
+                        run.tokens_used = tokens
                     cost = event.get("cost_usd")
-                    if cost is not None:
-                        run.cost_usd = float(cost)
+                    if cost is not None and not isinstance(cost, bool):
+                        try:
+                            val = float(cost)
+                        except (TypeError, ValueError):
+                            pass
+                        else:
+                            if math.isfinite(val):
+                                run.cost_usd = val
                 elif etype == "done":
                     run.result = event.get("result") or ""
                     done = True
@@ -562,7 +579,10 @@ def _run_worker(run: Run):
         if container is not None:
             if container.removal_error:
                 raise SandboxError(container.removal_error)
+            if session_mismatch:
+                raise SandboxError("Docker worker returned a different session ID")
             container.save_session(run.session_id)
+            session_saved = True
             if checkpoint and docker_git.is_checkpoint_ref(run.session_id, checkpoint):
                 try:
                     artifact = docker_git.run_operation(run.sandbox, run.cwd, "diff",
@@ -577,6 +597,8 @@ def _run_worker(run: Run):
             run.finish("failed", f"worker exceeded its {run.timeout}s timeout", "timeout")
         elif aborted or rc == 130 or run.abort_event.is_set():
             run.finish("aborted")
+        elif session_mismatch:
+            run.finish("failed", "worker returned a different session ID")
         elif rc == 0 and done and run.error is None:
             run.finish("done")
         elif run.error:
@@ -588,8 +610,14 @@ def _run_worker(run: Run):
             error = f"worker exited with code {rc}"
             run.finish("failed", f"{error}: {err_tail}" if err_tail else error)
     except SandboxError as error:
+        if container is not None and initial_session_id is None and not session_saved:
+            with run._lock:
+                run.session_id = None
         run.finish("failed", str(error), "sandbox_error")
     except Exception as e:
+        if container is not None and initial_session_id is None and not session_saved:
+            with run._lock:
+                run.session_id = None
         run.finish("failed", f"{type(e).__name__}: {e}")
     finally:
         if timer is not None:
@@ -778,6 +806,7 @@ def _workspace(root: Path, value: str | None, *, check_repository: bool = True) 
 
 def _sessions(root: Path, sandbox: DockerSandbox | None = None) -> list[tuple[float, Path]]:
     sessions = []
+    resolved_root = root.resolve()
     directory = sandbox.sessions if sandbox else Path(h.SESSION_DIR)
     for path in directory.glob("*.jsonl"):
         try:
@@ -785,12 +814,18 @@ def _sessions(root: Path, sandbox: DockerSandbox | None = None) -> list[tuple[fl
                 continue
             with path.open("rb") as stream:
                 header = json.loads(stream.readline(16 * 1024))
-            if isinstance(header, dict) and header.get("type") == "header" and header.get("cwd"):
-                cwd = Path(header["cwd"])
-                if sandbox:
-                    cwd = root / cwd.relative_to(WORKSPACE)
-                if not cwd.resolve().is_relative_to(root):
-                    continue
+            if not isinstance(header, dict) or header.get("type") != "header":
+                continue
+            raw_cwd = header.get("cwd")
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip() or "\0" in raw_cwd:
+                continue
+            cwd = Path(raw_cwd)
+            if not cwd.is_absolute():
+                continue
+            if sandbox:
+                cwd = resolved_root / cwd.relative_to(WORKSPACE)
+            if not cwd.resolve().is_relative_to(resolved_root):
+                continue
             sessions.append((path.stat().st_mtime, path))
         except (OSError, RuntimeError, ValueError, TypeError):
             continue
@@ -1546,7 +1581,15 @@ def cli_main(argv=None):
     parser.add_argument("--audit-log", help="private JSON Lines access log outside the workspace")
     parser.add_argument("--sandbox", choices=("docker", "process"),
                         help="worker isolation policy (host default: docker)")
+    parser.add_argument("--no-extensions", action="store_true",
+                        help="skip plugins, MCP and shell hooks in workers")
+    parser.add_argument("--no-checkpoint", action="store_true",
+                        help="disable per-turn git checkpoints in workers")
     args = parser.parse_args(argv)
+    if args.no_extensions:
+        h.STATE.NO_EXTENSIONS = True
+    if args.no_checkpoint:
+        h.STATE.CHECKPOINTS_ENABLED = False
     serve(args.host, args.port, args.api_key_file, sandbox_mode=args.sandbox,
           access_file=args.access_file, audit_log=args.audit_log)
 

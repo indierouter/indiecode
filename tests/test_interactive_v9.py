@@ -134,8 +134,18 @@ class InteractiveTests(unittest.TestCase):
             self.assertEqual(len(self.session.messages), 1)
 
     def test_session_tabs_preserve_drafts_and_shortcuts(self):
-        (self.state / "shortcuts.json").write_text('{"alt-j":"status"}')
+        (self.state / "shortcuts.json").write_text('{"alt-j":"status","alt-p":"status","alt-n":"files"}')
         self.tui = TuiController(self.session)
+        self.assertIn(("alt", b"j"), self.tui.shortcuts)
+        self.assertNotIn(("alt", b"p"), self.tui.shortcuts)
+        self.assertNotIn(("alt", b"n"), self.tui.shortcuts)
+        self.tui._record_history("hist one")
+        self.tui.handle_key(("alt", b"p"))
+        self.assertIsNone(self.tui.panel)
+        self.assertEqual(self.tui.input_buffer, "hist one")
+        self.tui.handle_key(("alt", b"n"))
+        self.assertIsNone(self.tui.panel)
+        self.assertEqual(self.tui.input_buffer, "")
         self.tui.handle_key(("alt", b"j"))
         self.assertEqual(self.tui.panel.kind, "status")
         self.tui.handle_key(("escape",))
@@ -146,6 +156,18 @@ class InteractiveTests(unittest.TestCase):
         self.tui.handle_key(("alt", b"2"))
         self.assertEqual(self.tui.input_buffer, "draft")
 
+    def test_files_panel_ctrl_r_refreshes_immediately_within_cache_ttl(self):
+        (self.work / "initial.py").write_text("x = 1\n")
+        self.tui.handle_key(("ctrl", "f"))
+        self.assertEqual(self.tui.panel.kind, "files")
+        self.assertEqual([r[0] for r in self.tui.panel.rows], ["initial.py"])
+        (self.work / "newly_added.py").write_text("y = 2\n")
+        # Default cached lookup still returns stale list within 10s TTL
+        self.assertNotIn("newly_added.py", [p for p, _ in commands._cached_repo_files(False)])
+        # Pressing Ctrl-R inside the Files panel passes force=True and shows the new file immediately
+        self.tui.handle_key(("ctrl", "r"))
+        self.assertIn("newly_added.py", [r[0] for r in self.tui.panel.rows])
+
     def test_production_commands_and_wide_diff(self):
         with patch.dict(os.environ, INDIECODE_ENVIRONMENT="production"):
             self.assertIn("ERROR", commands.cmd_init())
@@ -154,6 +176,10 @@ class InteractiveTests(unittest.TestCase):
             self.tui.handle_key(("shift_tab",))
             self.tui._run_command("/mode edit")
             self.assertEqual(STATE.MODE, "plan")
+            self.tui._run_command("/trust")
+            self.assertTrue(self.tui.transcript[-1]["text"].startswith("ERROR:"))
+            self.tui._run_command("/trust ttl 3")
+            self.assertTrue(self.tui.transcript[-1]["text"].startswith("ERROR:"))
         self.tui.expand_tools = True
         lines = self.tui._render_tool_diff_lines("@@ -1 +1 @@\n-old\n+new", 120, 20)
         row = "".join(text for text, _ in lines[-1])

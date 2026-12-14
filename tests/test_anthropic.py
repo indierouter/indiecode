@@ -19,6 +19,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from indiecode import anthropic as _anthropic
 from indiecode import providers
 from indiecode.state import BUILTIN_PROVIDERS, STATE
 
@@ -35,9 +36,13 @@ def provider_server(responses):
     class Handler(BaseHTTPRequestHandler):
         def dispatch(self, payload):
             requests.put((self.path, {k.lower(): v for k, v in self.headers.items()}, payload))
-            status, content_type, body = next(responses)
+            entry = next(responses)
+            status, content_type, body = entry[:3]
+            extra_headers = entry[3] if len(entry) > 3 else {}
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
             self.send_header("Connection", "close")
             self.end_headers()
             if callable(body):
@@ -302,6 +307,75 @@ class AnthropicTests(unittest.TestCase):
                 self.assertIsInstance(failures.get_nowait(), KeyboardInterrupt)
             finally:
                 release.set()
+
+    def test_codemode_failure_sets_is_error_on_tool_result(self):
+        messages = [
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "codemode", "arguments": "{}"}},
+                {"id": "t2", "type": "function", "function": {"name": "codemode", "arguments": "{}"}},
+                {"id": "t3", "type": "function", "function": {"name": "codemode", "arguments": "{}"}},
+                {"id": "t4", "type": "function", "function": {"name": "codemode", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "t1", "name": "codemode",
+             "content": "Script failed (0.12s)\nScript error: ValueError: bad"},
+            {"role": "tool", "tool_call_id": "t2",
+             "content": "Script failed (0.00s)\nScript error: SyntaxError"},
+            {"role": "tool", "tool_call_id": "t3", "name": "codemode",
+             "content": "Script completed (0.01s)\nok"},
+            {"role": "tool", "tool_call_id": "t4", "name": "codemode",
+             "content": "Script failed (0.01s)", "is_error": False},
+        ]
+        payload = _anthropic.build_payload(messages, None, model="claude", stream=False,
+                                           max_tokens=100, cache_ttl=None)
+        blocks = payload["messages"][1]["content"]
+        self.assertTrue(blocks[0].get("is_error"))
+        self.assertTrue(blocks[1].get("is_error"))
+        self.assertNotIn("is_error", blocks[2])
+        self.assertFalse(blocks[3].get("is_error"))
+
+    def test_anthropic_fallback_uses_anthropic_retry_classification(self):
+        ok_reply = {"content": [{"type": "text", "text": "from-fallback"}],
+                    "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 3}}
+        err_body = {"type": "error", "error": {"type": "conflict_error", "message": "conflict"}}
+        # HTTP 409 is Anthropic-retryable -> should fail over to fallback.
+        with provider_server([
+            (409, "application/json", err_body),
+            (200, "application/json", ok_reply),
+        ]) as (url, requests):
+            with (patch.multiple(STATE, PROVIDERS={
+                "primary": {"api": "anthropic", "base_url": url, "api_key": "k", "model": "claude-a"},
+                "backup": {"api": "anthropic", "base_url": url, "api_key": "k", "model": "claude-b"},
+            }, ACTIVE_PROVIDER="primary", ACTIVE_MODEL_OVERRIDE=""),
+                  patch.object(STATE, "FALLBACK_MODEL", "@backup:claude-b", create=True)):
+                runtime = providers.RuntimeState.from_ref("@primary:claude-a")
+                text, _, _ = providers.chat([{"role": "user", "content": "hi"}],
+                                            retries=1, stream=False, runtime=runtime)
+            self.assertEqual(text, "from-fallback")
+            self.assertEqual(requests.qsize(), 2)
+
+        # HTTP 500 with x-should-retry: false must NOT fail over on Anthropic.
+        with provider_server([
+            (500, "application/json", err_body, {"x-should-retry": "false"}),
+        ]) as (url, requests):
+            with (patch.multiple(STATE, PROVIDERS={
+                "primary": {"api": "anthropic", "base_url": url, "api_key": "k", "model": "claude-a"},
+                "backup": {"api": "anthropic", "base_url": url, "api_key": "k", "model": "claude-b"},
+            }, ACTIVE_PROVIDER="primary", ACTIVE_MODEL_OVERRIDE=""),
+                  patch.object(STATE, "FALLBACK_MODEL", "@backup:claude-b", create=True)):
+                runtime = providers.RuntimeState.from_ref("@primary:claude-a")
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    providers.chat([{"role": "user", "content": "hi"}],
+                                   retries=1, stream=False, runtime=runtime)
+                caught.exception.close()
+            self.assertEqual(requests.qsize(), 1)
+
+    def test_anthropic_model_listing_bounds_pagination(self):
+        pages = ((200, "application/json", {"data": [{"id": f"m-{i}"}], "has_more": True, "last_id": f"c-{i}"})
+                 for i in range(150))
+        with provider_server(pages) as (url, requests):
+            with self.assertRaisesRegex(RuntimeError, "pagination limit"):
+                providers._get_models(url, "key", api="anthropic")
+        self.assertEqual(requests.qsize(), 100)
 
 
 if __name__ == "__main__":

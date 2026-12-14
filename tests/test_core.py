@@ -3023,6 +3023,273 @@ def test_custom_markdown_slash_commands():
         h.STATE.TRUST_STORE.clear(); h.STATE.TRUST_STORE.update(old_store)
 
 
+def test_providers_key_preserves_settings_and_key_command_status():
+    """/providers key preserves all existing provider settings; _provider_key_status recognizes api_key_command; /effort lists xhigh."""
+    import tempfile
+    old = (dict(h.PROVIDERS), dict(h.USER_PROVIDERS), h.ACTIVE_PROVIDER,
+           h.PROVIDER_OVERRIDE, h.HARNESS_HOME, dict(h._MODELS_CACHE),
+           h.providers._get_models, dict(h.STATE._KEY_CMD_CACHE))
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            h.STATE.HARNESS_HOME = Path(d)
+            h.STATE.PROVIDER_OVERRIDE = ""
+            h.load_providers()
+            h.providers._get_models = lambda u, k, **kw: [("claude-sonnet-4-6", 200000)]
+
+            # Setting a key on builtin anthropic preserves api='anthropic'
+            out = h.cmd_providers("key anthropic sk-ant-builtin-123")
+            assert "key set for @anthropic" in out, out
+            assert h.STATE.PROVIDERS["anthropic"]["api"] == "anthropic"
+            assert h.STATE.USER_PROVIDERS["anthropic"]["api"] == "anthropic"
+            assert "api_key_env" not in h.STATE.USER_PROVIDERS["anthropic"]
+
+            # Setting a key on a richly configured provider preserves all settings
+            rich = {
+                "base_url": "https://api.anthropic.com/v1",
+                "api": "anthropic",
+                "api_key_env": "UNSET_ANTHROPIC_ENV",
+                "api_key_command": ["echo", "old-cmd-key"],
+                "max_tokens": 16384,
+                "prompt_caching": True,
+                "prompt_cache_ttl": "1h",
+                "timeout": 90,
+                "capabilities": {"vision": True, "tools": True},
+                "reasoning_effort": "high",
+                "model": "claude-sonnet-4-6",
+                "default": True,
+            }
+            h.STATE.PROVIDERS["anthropic"] = dict(rich)
+            h.STATE.USER_PROVIDERS["anthropic"] = dict(rich)
+            h.STATE._KEY_CMD_CACHE["anthropic"] = "old-cmd-key"
+            h.cmd_providers("key anthropic sk-ant-override-456")
+            saved = json.loads((Path(d) / "providers.json").read_text())["providers"]["anthropic"]
+            for field in ("base_url", "api", "max_tokens", "prompt_caching", "prompt_cache_ttl",
+                          "timeout", "capabilities", "reasoning_effort", "model", "default"):
+                assert saved[field] == rich[field], (field, saved.get(field))
+            assert saved["api_key"] == "sk-ant-override-456"
+            assert "api_key_env" not in saved and "api_key_command" not in saved
+            assert "anthropic" not in h.STATE._KEY_CMD_CACHE
+
+            # _provider_key_status recognizes api_key_command instead of showing ✗
+            st_cmd = h.commands._provider_key_status("vault", {
+                "base_url": "https://vault.example/v1",
+                "api_key_env": "DEFINITELY_UNSET_VAULT_ENV_999",
+                "api_key_command": ["echo", "secret"],
+            })
+            assert "cmd" in st_cmd and "✗" not in st_cmd, st_cmd
+            st_cmd_only = h.commands._provider_key_status("vault2", {
+                "base_url": "https://vault.example/v1",
+                "api_key_command": ["echo", "secret"],
+            })
+            assert "cmd" in st_cmd_only, st_cmd_only
+
+            # /effort usage string includes xhigh
+            msgs = []
+            h.handle_command("/effort", MockSession(), say=msgs.append)
+            assert "xhigh" in msgs[-1], msgs
+    finally:
+        h.PROVIDERS.clear(); h.PROVIDERS.update(old[0])
+        h.USER_PROVIDERS.clear(); h.USER_PROVIDERS.update(old[1])
+        h.STATE.ACTIVE_PROVIDER, h.STATE.PROVIDER_OVERRIDE = old[2], old[3]
+        h.STATE.HARNESS_HOME = old[4]
+        h._MODELS_CACHE.clear(); h._MODELS_CACHE.update(old[5])
+        h.providers._get_models = old[6]
+        h.STATE._KEY_CMD_CACHE.clear(); h.STATE._KEY_CMD_CACHE.update(old[7])
+
+
+def test_codemode_recursion_guard_output_filtering_and_budget_serialization():
+    """codemode keeps in_codemode across tool calls, filters inner outputs & store, and serializes parallel() under budget."""
+    import tempfile
+    from indiecode import codemode as _cm, policy as _pol
+    old = _save_capability_globals()
+    old_sdir = h.STATE.SESSION_DIR
+    old_budget = getattr(h.STATE, "BUDGET", None)
+    had_budget = hasattr(h.STATE, "BUDGET")
+    old_mode = h.PERMISSIONS.get("mode")
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            h.STATE.HARNESS_HOME = root
+            h.STATE.CWD = root
+            h.STATE.SESSION_DIR = root / "sessions"
+            h.PERMISSIONS["mode"] = "edit"
+            (root / "secret.txt").write_text("password=TOPSECRET987\nAuthorization: Bearer tok_secret_xyz\n")
+
+            # Custom tools: one tries to recurse into codemode, one measures concurrency, one returns a failing secret
+            concurrency = {"cur": 0, "peak": 0}
+            c_lock = threading.Lock()
+            def _recurse_tool():
+                return h._execute_one_tool_result("codemode", json.dumps({"code": "return 'escaped'"}))
+            def _probe_tool():
+                with c_lock:
+                    concurrency["cur"] += 1
+                    concurrency["peak"] = max(concurrency["peak"], concurrency["cur"])
+                time.sleep(0.04)
+                with c_lock:
+                    concurrency["cur"] -= 1
+                return "ok"
+            def _fail_secret_tool():
+                return h.ToolResult.failure("ERROR: password=FAILSECRET123")
+
+            caps = h.build_capabilities(reuse_mcp=[])
+            caps.tools["recurse_cm"] = _recurse_tool
+            caps.tools["probe_conc"] = _probe_tool
+            caps.tools["fail_secret"] = _fail_secret_tool
+            h.install_capabilities(caps)
+
+            # 1) Recursion guard survives _execute_one_tool_result()
+            r_rec = h._execute_one_tool_result(
+                "codemode",
+                json.dumps({"code": "return tools.try_call('recurse_cm')"}),
+                capabilities=caps,
+            )
+            assert r_rec.ok and "recursively" in r_rec.text and "escaped" not in r_rec.text, r_rec.text
+
+            # 2) Inner tool outputs are filtered BEFORE codemode can encode/reverse/store them
+            sess = h.Session()
+            rt = h.RuntimeState.from_ref(None, session=sess)
+            try:
+                r_filt = h._execute_one_tool_result(
+                    "codemode",
+                    json.dumps({"code": (
+                        "raw = tools.read(path='secret.txt')\n"
+                        "store('rev', raw[::-1])\n"
+                        "store('creds', {'password': 'DIRECTSECRET', 'ok': 1})\n"
+                        "store('password', 'KEYSECRET')\n"
+                        "return raw[::-1]\n"
+                    )}),
+                    capabilities=caps, runtime=rt,
+                )
+                assert r_filt.ok, r_filt.text
+                assert "789TERCESPOT" not in r_filt.text and "TOPSECRET987" not in r_filt.text, r_filt.text
+                assert "DIRECTSECRET" not in json.dumps(sess.codemode_store)
+                assert "KEYSECRET" not in json.dumps(sess.codemode_store)
+                assert sess.codemode_store["creds"]["ok"] == 1
+                assert "DIRECTSECRET" not in sess.path.read_text()
+                assert "KEYSECRET" not in sess.path.read_text()
+            finally:
+                sess.close()
+
+            # 3) Failed ToolResult redacts both .text and .error, and filter_output is idempotent
+            r_fail = h._execute_one_tool_result("fail_secret", "{}", capabilities=caps)
+            assert not r_fail.ok
+            assert "FAILSECRET123" not in r_fail.text and "FAILSECRET123" not in (r_fail.error or "")
+            once = _pol.filter_output("password=abc")
+            assert once == "password=[redacted]" and _pol.filter_output(once) == once
+
+            # 4) Metered budget forces parallel() workers = 1
+            h.STATE.BUDGET = (1000, None)
+            concurrency["cur"] = concurrency["peak"] = 0
+            r_par = h._execute_one_tool_result(
+                "codemode",
+                json.dumps({"code": "return parallel([('probe_conc', {}) for _ in range(3)], max_workers=8)"}),
+                capabilities=caps,
+            )
+            assert r_par.ok and concurrency["peak"] == 1, (concurrency, r_par.text)
+    finally:
+        if had_budget:
+            h.STATE.BUDGET = old_budget
+        elif hasattr(h.STATE, "BUDGET"):
+            delattr(h.STATE, "BUDGET")
+        h.STATE.SESSION_DIR = old_sdir
+        if old_mode is None:
+            h.PERMISSIONS.pop("mode", None)
+        else:
+            h.PERMISSIONS["mode"] = old_mode
+        _restore_capability_globals(old)
+
+
+def test_subagent_plan_mode_filters_mutating_schemas_and_cli_help():
+    """Subagent schemas exclude mutating tools in plan mode; CLI help uses INDIECODE_* env names."""
+    old_mode = h.PERMISSIONS.get("mode")
+    old_loop = h.core.agent_loop
+    seen = {}
+    try:
+        h.PERMISSIONS["mode"] = "plan"
+        def fake_loop(messages, schemas, **kwargs):
+            seen["schemas"] = [s["function"]["name"] for s in schemas]
+            seen["allowed"] = set(kwargs.get("allowed_tools") or ())
+            return "planned"
+        h.core.agent_loop = fake_loop
+        out = h.tool_task("inspect repo", name="plan-sub")
+        assert out == "planned"
+        for mut in ("write", "edit", "bash"):
+            assert mut not in seen["schemas"] and mut not in seen["allowed"], (mut, seen)
+        assert "read" in seen["schemas"] and "search" in seen["schemas"], seen
+
+        help_text = h.build_arg_parser().format_help()
+        assert "INDIECODE_MODEL" in help_text and "INDIECODE_BASE_URL" in help_text and "INDIECODE_API_KEY" in help_text
+        assert "HARNESS_MODEL" not in help_text and "HARNESS_BASE_URL" not in help_text and "HARNESS_API_KEY" not in help_text
+    finally:
+        h.core.agent_loop = old_loop
+        if old_mode is None:
+            h.PERMISSIONS.pop("mode", None)
+        else:
+            h.PERMISSIONS["mode"] = old_mode
+
+
+def test_symlink_cwd_deny_rules_and_session_trust_config_hash_renewal():
+    """Symlinked CWD honors relative deny rules; /trust refreshes SESSION_CONFIG_HASH for --trust sessions."""
+    import tempfile
+    from indiecode import operations
+    old_cwd = h.STATE.CWD
+    old_perms = dict(h.STATE.PERMISSIONS)
+    old_trust_file = h.STATE.TRUST_FILE
+    old_trust_store = dict(h.STATE.TRUST_STORE)
+    old_session_trust = h.STATE.SESSION_TRUST
+    old_cfg_hash = h.STATE.SESSION_CONFIG_HASH
+    old_no_ext = h.STATE.NO_EXTENSIONS
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            real_ws = root / "real_ws"
+            (real_ws / "secrets").mkdir(parents=True)
+            (real_ws / "secrets" / ".env").write_text("SECRET=1\n")
+            (real_ws / ".indiecode").mkdir()
+            cfg = real_ws / ".indiecode" / "config.json"
+            cfg.write_text(json.dumps({"verify_cmd": "echo v1"}))
+            link_ws = root / "link_ws"
+            link_ws.symlink_to(real_ws)
+
+            # 1) Relative deny rules work even when STATE.CWD is an unresolved symlink
+            h.STATE.CWD = link_ws
+            h.STATE.PERMISSIONS.clear()
+            h.STATE.PERMISSIONS.update({"mode": "edit", "allow": [], "deny": ["Read(secrets/*)", "Write(blocked.txt)"]})
+            dec_abs, _ = h.check_permission("read", {"path": str(real_ws / "secrets" / ".env")})
+            dec_rel, _ = h.check_permission("read", {"path": "./secrets/.env"})
+            dec_w, _ = h.check_permission("write", {"path": str(real_ws / "blocked.txt")})
+            assert dec_abs == "deny" and dec_rel == "deny" and dec_w == "deny", (dec_abs, dec_rel, dec_w)
+
+            # 2) /trust refreshes SESSION_CONFIG_HASH so --trust sessions can renew .indiecode/config.json
+            h.STATE.CWD = real_ws
+            h.STATE.TRUST_FILE = root / "trust.json"
+            h.STATE.TRUST_STORE.clear()
+            h.STATE.NO_EXTENSIONS = False
+            h.STATE.SESSION_TRUST = True
+            h.STATE.SESSION_CONFIG_HASH = h.permissions.project_resource_hashes(real_ws).get(".indiecode/config.json")
+            assert operations.project_verification() == ("echo v1", 300)
+
+            cfg.write_text(json.dumps({"verify_cmd": "echo v2"}))
+            try:
+                operations.project_verification()
+                assert False, "modified config.json should require re-trust"
+            except PermissionError:
+                pass
+
+            said = []
+            h.handle_command("/trust", MockSession(), say=said.append)
+            assert any("trusted project" in s for s in said), said
+            assert operations.project_verification() == ("echo v2", 300)
+    finally:
+        h.STATE.CWD = old_cwd
+        h.STATE.PERMISSIONS.clear(); h.STATE.PERMISSIONS.update(old_perms)
+        h.STATE.TRUST_FILE = old_trust_file
+        h.STATE.TRUST_STORE.clear(); h.STATE.TRUST_STORE.update(old_trust_store)
+        h.STATE.SESSION_TRUST = old_session_trust
+        h.STATE.SESSION_CONFIG_HASH = old_cfg_hash
+        h.STATE.NO_EXTENSIONS = old_no_ext
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_")]
     for name, t in tests:

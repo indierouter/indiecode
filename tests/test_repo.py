@@ -141,6 +141,71 @@ class RepoTests(unittest.TestCase):
         limited = self.query("symbols", paths=["items.py"], limit=1)
         self.assertEqual((len(limited["symbols"]), limited["total"]), (1, 2))
 
+    def test_script_brace_depth_regex_literals_and_dot_imports(self):
+        locals_block = "\n".join(f"  const local_{i} = {i};" for i in range(200))
+        self.write(
+            "web/big.ts",
+            "export function big() {\n"
+            f"{locals_block}\n"
+            "  let temp = 1;\n"
+            "  var old = 2;\n"
+            "}\n"
+            "const r1 = /\\/*/;\n"
+            "const r2 = /'/;\n"
+            "const r3 = /\\{/;\n"
+            "const r4 = /[/]/g;\n"
+            "const ratio = a / b / c;\n"
+            "export namespace NS {\n"
+            "  export const exportedInNs = 1;\n"
+            "  const privateInNs = 2;\n"
+            "}\n"
+            "export function afterLocalsAndRegex() {}\n",
+        )
+        symbols = self.query("symbols", paths=["web/big.ts"])
+        names = {row["name"] for row in symbols["symbols"]}
+        self.assertIn("big", names)
+        self.assertIn("afterLocalsAndRegex", names)
+        self.assertIn("exportedInNs", names)
+        self.assertNotIn("local_0", names)
+        self.assertNotIn("temp", names)
+        self.assertNotIn("old", names)
+        self.assertNotIn("privateInNs", names)
+        self.assertEqual(symbols["index"]["file_records_truncated"], 0)
+
+        self.write("index.ts", "export const rootIndex = 1;\n")
+        self.write("web/index.ts", "export const webIndex = 1;\n")
+        self.write("web/sub/index.ts", "export const subIndex = 1;\n")
+        self.write("web/sub/child.ts", 'import ".";\nimport "..";\n')
+        self.write("web/peer.ts", 'import { rootIndex } from "..";\n')
+        self.write("root_app.ts", 'import { rootIndex } from ".";\n')
+        deps = {
+            row["path"]: row["imports"]
+            for row in self.query("dependencies", paths=["web/sub/child.ts", "web/peer.ts", "root_app.ts"])["dependencies"]
+        }
+        self.assertEqual(deps["web/sub/child.ts"], ["web/index.ts", "web/sub/index.ts"])
+        self.assertEqual(deps["web/peer.ts"], ["index.ts"])
+        self.assertEqual(deps["root_app.ts"], ["index.ts"])
+
+    def test_cache_byte_limit_unlinks_stale_cache_and_traversal_ignores_skipped_dirs(self):
+        self.write("src/app.py", "def initial_sym(): pass\n")
+        self.query("status")
+        cache_file, = self.cache.glob("*.json")
+        self.assertTrue(cache_file.exists())
+        self.write("src/app.py", "def updated_sym(): pass\n")
+        with patch.object(repo, "_MAX_CACHE_BYTES", 10):
+            result = self.query("symbols", query="updated_sym")
+        self.assertEqual([row["name"] for row in result["symbols"]], ["updated_sym"])
+        self.assertFalse(cache_file.exists())
+
+        for i in range(10):
+            self.write(f".hidden_{i}/ignored.py", "def hidden(): pass\n")
+        for skipped in ("node_modules", "build", "dist", "target", "vendor"):
+            self.write(f"{skipped}/ignored.py", "def skipped(): pass\n")
+        with patch.object(repo, "_MAX_ENTRIES", 5):
+            scanned = self.query("symbols", query="updated_sym")
+        self.assertFalse(scanned["index"]["truncated"])
+        self.assertEqual([row["name"] for row in scanned["symbols"]], ["updated_sym"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,8 @@ class DiffError(Exception):
 
 def _git_command(*args):
     return ["git", "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false",
-            "-c", "color.ui=false", "-c", "color.interactive=false", "-c", "apply.ignoreWhitespace=no", *args]
+            "-c", "color.ui=false", "-c", "color.interactive=false", "-c", "apply.ignoreWhitespace=no",
+            "-c", "diff.relative=false", *args]
 
 
 def _git_env():
@@ -96,7 +97,7 @@ def _terminal():
 
 def _prompt(message):
     print(message, end=" ", flush=True)
-    return sys.stdin.readline(64).strip().lower()
+    return sys.stdin.readline().strip().lower()
 
 
 def _git_apply(root, patch, *options):
@@ -108,6 +109,15 @@ def _require_writable_profile(root):
 
     if active_profile(root).read_only:
         raise DiffError("The active environment profile makes this workspace read-only")
+
+
+def _untracked_symlink_patch(root, path, binary_options):
+    target = os.readlink(os.fsencode(root / path))
+    with tempfile.TemporaryDirectory() as scratch:
+        _capture(scratch, "init", "-q", "--template=")
+        oid = _capture(scratch, "hash-object", "-w", "--stdin", data=target).decode("ascii").strip()
+        _capture(scratch, "update-index", "--add", "--cacheinfo", "120000", oid, path)
+        return _capture(scratch, "diff", "--cached", *binary_options)
 
 
 def _stage(cwd, paths, hunks):
@@ -128,11 +138,27 @@ def _stage(cwd, paths, hunks):
     untracked = set(new_files)
     for path in candidates:
         if path in untracked:
-            # A directory here is an untracked nested Git repository.
-            if (root / path).is_dir() or path.endswith("/"):
+            if path.endswith("/"):
                 print(f"Skipping nested Git repository {_path_label(path)}.")
                 continue
-            patch = _capture(root, "diff", "--no-index", *binary_options, "--", os.devnull, path, valid=(0, 1))
+            try:
+                mode = os.lstat(root / path).st_mode
+            except OSError:
+                continue
+            if stat.S_ISDIR(mode):
+                # A directory here is an untracked nested Git repository.
+                print(f"Skipping nested Git repository {_path_label(path)}.")
+                continue
+            if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                print(f"Skipping special file {_path_label(path)}.")
+                continue
+            if stat.S_ISLNK(mode):
+                try:
+                    patch = _untracked_symlink_patch(root, path, binary_options)
+                except OSError:
+                    continue
+            else:
+                patch = _capture(root, "diff", "--no-index", *binary_options, "--", os.devnull, path, valid=(0, 1))
         else:
             patch = _capture(root, "diff", *binary_options, "--", path)
         if not patch:

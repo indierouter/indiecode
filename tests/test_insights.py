@@ -1,6 +1,8 @@
 """Offline tests for recall, model routing, metrics, and tool-use evaluations."""
+import io
 import json
 import os
+from contextlib import redirect_stdout
 from pathlib import Path
 import subprocess
 import sys
@@ -90,12 +92,97 @@ class Insights(unittest.TestCase):
     def test_eval_and_deduplicate(self):
         self.assertEqual(len(self.ic("eval", "regression", "--list")[0]), 8)
         tool = {"id": "1", "type": "function", "function": {"name": "inspect", "arguments": "{}"}}
-        with patch.object(providers, "chat", side_effect=[("", [tool], ""), ("3", None, "")]):
+        with patch.object(providers, "chat", side_effect=[("", [tool], ""), ("3", None, "")]) as mocked:
             self.assertTrue(evaluations.trial(providers.RuntimeState.from_ref("test"),
                                               evaluations.CASES["agents"][-1])["ok"])
+            self.assertEqual(mocked.call_args_list[0].args[1], [evaluations.INSPECT])
+            self.assertEqual(mocked.call_args_list[1].args[1], [evaluations.INSPECT])
         messages = [dict(role="tool", tool_call_id=str(i), content="x"*1000) for i in range(3)]
         self.assertEqual(workflows.deduplicate(messages), 2)
         self.assertEqual(messages[-1]["content"], "x"*1000)
+
+    def test_eval_validates_args_budget_metrics_and_sanitizes_display(self):
+        case = evaluations.CASES["agents"][-1]
+        for bad_args in ("not-json", '{"extra": 1}', "[]", "", None):
+            bad_tool = {"id": "1", "type": "function", "function": {"name": "inspect", "arguments": bad_args}}
+            with patch.object(providers, "chat", return_value=("", [bad_tool], "")) as mocked:
+                result = evaluations.trial(providers.RuntimeState.from_ref("test"), case)
+            self.assertFalse(result["ok"], bad_args)
+            self.assertEqual(mocked.call_count, 1)
+
+        with patch.object(providers, "chat", side_effect=workflows.BudgetError("token limit reached")):
+            with self.assertRaises(workflows.BudgetError):
+                evaluations.trial(providers.RuntimeState.from_ref("test"), case)
+
+        # Omitted usage reports tokens_per_success=None and cost_usd=None, and cli sets JSON_MODE.
+        tool = {"id": "1", "type": "function", "function": {"name": "inspect", "arguments": "{}"}}
+        answers = [c[3][0] for c in evaluations.CASES["coding"]]
+        side_effect = []
+        for ans in answers:
+            side_effect.extend([("", [tool], ""), (ans, None, "")])
+        out = io.StringIO()
+        with (patch.object(STATE, "HARNESS_HOME", self.cwd / "state"),
+              patch.object(STATE, "JSON_MODE", False),
+              patch.object(STATE, "BUDGET", (None, None), create=True),
+              patch.object(STATE, "BUDGET_FAILURE", "", create=True),
+              patch.object(providers, "chat", side_effect=side_effect),
+              redirect_stdout(out)):
+            rc = evaluations.cli(["coding", "--json"])
+            self.assertTrue(STATE.JSON_MODE)
+        self.assertEqual(rc, 0)
+        report = json.loads(out.getvalue())
+        self.assertIsNone(report["tokens_per_success"])
+        self.assertIsNone(report["cost_usd"])
+
+        # Reported usage populates tokens_per_success and aggregate cost_usd.
+        def fake_priced_chat(messages, _tools=None, *, runtime=None, **_kw):
+            runtime.usage.add({"prompt_tokens": 1000, "completion_tokens": 1000, "total_tokens": 2000}, "gpt-4o")
+            if len(messages) == 2:
+                return "", [tool], ""
+            for _, _, fixture, valid in evaluations.CASES["coding"]:
+                if messages[-1]["content"] == fixture:
+                    return valid[0], None, ""
+            return "", None, ""
+
+        out = io.StringIO()
+        with (patch.object(STATE, "HARNESS_HOME", self.cwd / "state"),
+              patch.object(STATE, "JSON_MODE", False),
+              patch.object(STATE, "BUDGET", (None, None), create=True),
+              patch.object(STATE, "BUDGET_FAILURE", "", create=True),
+              patch.object(providers, "chat", side_effect=fake_priced_chat),
+              redirect_stdout(out)):
+            rc = evaluations.cli(["coding", "--model", "gpt-4o", "--json"])
+        self.assertEqual(rc, 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["tokens_per_success"], 4000.0)
+        self.assertEqual(report["cost_usd"], 0.05)
+
+        # Plain-text error details are sanitized against ANSI, bidi overrides, and newline spoofing.
+        out = io.StringIO()
+        with (patch.object(STATE, "HARNESS_HOME", self.cwd / "state"),
+              patch.object(STATE, "JSON_MODE", True),
+              patch.object(STATE, "BUDGET", (None, None), create=True),
+              patch.object(STATE, "BUDGET_FAILURE", "", create=True),
+              patch.object(providers, "chat", side_effect=RuntimeError("\x1b[31mboom\x1b[0m\u202e\nPASS forged")),
+              redirect_stdout(out)):
+            rc = evaluations.cli(["coding"])
+            self.assertFalse(STATE.JSON_MODE)
+        self.assertEqual(rc, 1)
+        rendered = out.getvalue()
+        self.assertNotIn("\x1b", rendered)
+        self.assertNotIn("\u202e", rendered)
+        self.assertNotIn("PASS forged", rendered)
+        self.assertIn("boom", rendered)
+
+        # End-to-end budget failure in `ic eval --json` emits JSON error and exits with code 7.
+        with FakeOpenAI() as fake:
+            env = dict(self.env, INDIECODE_BASE_URL=fake.base_url)
+            run = subprocess.run([sys.executable, ROOT / "ic", "eval", "coding", "--max-tokens", "1", "--json"],
+                                 env=env, cwd=self.cwd, capture_output=True, timeout=12, text=True)
+            self.assertEqual(run.returncode, 7, run.stderr + run.stdout)
+            err_lines = [json.loads(line) for line in run.stdout.splitlines()]
+            self.assertEqual(len(err_lines), 1)
+            self.assertEqual((err_lines[0]["type"], err_lines[0]["reason"]), ("error", "budget"))
 
 
 if __name__ == "__main__":

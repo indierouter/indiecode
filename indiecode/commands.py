@@ -789,12 +789,15 @@ def cmd_models(arg: str, session) -> str:
 
 def _provider_key_status(name: str, cfg: dict) -> str:
     """Human-readable key state for the /providers listing."""
+    envvar = cfg.get("api_key_env")
+    if envvar and os.environ.get(envvar):
+        return f"key: env {envvar}"
+    if cfg.get("api_key_command"):
+        return "key: cmd"
     if cfg.get("api_key"):
         return "key: set"
-    envvar = cfg.get("api_key_env")
     if envvar:
-        return f"key: env {envvar}" if os.environ.get(envvar) else (
-            f"key: ✗ — /providers key {name} <key> (or set {envvar})")
+        return f"key: ✗ — /providers key {name} <key> (or set {envvar})"
     return ""   # local endpoints without keys
 
 def _select_provider(name: str) -> str:
@@ -857,18 +860,20 @@ def cmd_providers(arg: str) -> str:
     if len(parts) == 1 and sub in STATE.PROVIDERS:
         return _select_provider(sub)
     if sub == "key" and len(parts) >= 3:
+        import copy
         name, key = parts[1], " ".join(parts[2:])
         if name not in STATE.PROVIDERS:
             return f"ERROR: unknown provider '@{name}'"
-        # explicit inline key: stored as a user override WITHOUT api_key_env
-        # so it wins over any env indirection from the builtin entry
-        cfg = {"base_url": STATE.PROVIDERS[name]["base_url"], "api_key": key}
-        if STATE.PROVIDERS[name].get("model"):
-            cfg["model"] = STATE.PROVIDERS[name]["model"]
-        if STATE.PROVIDERS[name].get("default"):
-            cfg["default"] = True
+        # explicit inline key: preserve existing provider settings (api, max_tokens,
+        # prompt_caching, timeout, capabilities, etc.) as a user override WITHOUT
+        # env/command indirection so it wins over any indirection from the builtin entry
+        cfg = copy.deepcopy({**STATE.USER_PROVIDERS.get(name, {}), **STATE.PROVIDERS[name]})
+        cfg.pop("api_key_env", None)
+        cfg.pop("api_key_command", None)
+        cfg["api_key"] = key
+        STATE._KEY_CMD_CACHE.pop(name, None)
         STATE.USER_PROVIDERS[name] = cfg
-        STATE.PROVIDERS[name] = dict(cfg)
+        STATE.PROVIDERS[name] = copy.deepcopy(cfg)
         _providers.save_providers()
         models = _providers.fetch_models(name, force=True)
         note = (f", {len(models)} models fetched" if models
@@ -1113,11 +1118,11 @@ def cmd_copy(arg: str, session) -> str:
 
 _AT_FILES_CACHE = (None, False, 0.0, [])  # (cwd, include_dotfiles, monotonic_ts, [(rel, sz_s), ...])
 
-def _cached_repo_files(include_dotfiles: bool) -> list:
+def _cached_repo_files(include_dotfiles: bool, force: bool = False) -> list:
     global _AT_FILES_CACHE
     now = time.monotonic()
     c_cwd, c_dot, c_ts, c_items = _AT_FILES_CACHE
-    if c_cwd == STATE.CWD and c_dot == include_dotfiles and (now - c_ts) < 10.0:
+    if not force and c_cwd == STATE.CWD and c_dot == include_dotfiles and (now - c_ts) < 10.0:
         return c_items
     skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
     items = []
@@ -1260,7 +1265,7 @@ def handle_command(line: str, session: "Session", say=None) -> "tuple | None":
             say("thinking effort -> default")
         else:
             say(f"current thinking effort: {STATE.REASONING_EFFORT or 'default'} "
-                "(usage: /effort low|medium|high|none|default)")
+                "(usage: /effort low|medium|high|xhigh|none|default)")
     elif cmd == "/codemode":
         arg = arg.lower()
         if arg in ("on", "only", "off"):
@@ -1282,16 +1287,24 @@ def handle_command(line: str, session: "Session", say=None) -> "tuple | None":
             else:
                 try:
                     days = float(parts[1])
-                    if days <= 0:
+                    if not (days > 0) or days == float("inf"):
                         raise ValueError
                 except ValueError:
                     say("usage: /trust ttl <positive_days>")
                 else:
-                    _permissions.set_trusted(STATE.CWD, True, ttl_days=days)
-                    say(f"trusted project for {days:g}d: {STATE.CWD} (persisted to {STATE.TRUST_FILE})")
+                    try:
+                        _permissions.set_trusted(STATE.CWD, True, ttl_days=days)
+                    except (PermissionError, OSError) as e:
+                        say(f"ERROR: {_redact(e)}")
+                    else:
+                        say(f"trusted project for {days:g}d: {STATE.CWD} (persisted to {STATE.TRUST_FILE})")
         else:
-            _permissions.set_trusted(STATE.CWD, True)
-            say(f"trusted project: {STATE.CWD} (persisted to {STATE.TRUST_FILE})")
+            try:
+                _permissions.set_trusted(STATE.CWD, True)
+            except (PermissionError, OSError) as e:
+                say(f"ERROR: {_redact(e)}")
+            else:
+                say(f"trusted project: {STATE.CWD} (persisted to {STATE.TRUST_FILE})")
     elif cmd == "/about":
         say(_about_info(session))
     elif cmd == "/context":

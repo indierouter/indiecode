@@ -40,6 +40,12 @@ _JS_TOKENS = re.compile(
     r"(?P<string>\"(?:\\[\s\S]|[^\"\\\r\n])*\"|'(?:\\[\s\S]|[^'\\\r\n])*')|"
     r"(?P<template>`(?:\\[\s\S]|[^`\\])*`)|(?P<name>[$A-Za-z_][$\w]*)|(?P<punct>\S)"
 )
+_JS_REGEX = re.compile(r"/(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\\[\r\n])+/[A-Za-z]*")
+_JS_REGEX_PREV_PUNCT = set("=([{,:;!?&|^~+-*%<>/")
+_JS_REGEX_PREV_KEYWORDS = {
+    "return", "case", "throw", "in", "of", "typeof", "void",
+    "delete", "new", "yield", "await", "else", "do", "export", "default",
+}
 _JS_DECLARATIONS = {"function", "class", "interface", "enum", "type", "const", "let", "var"}
 _JS_MODIFIERS = {"export", "default", "declare", "async", "abstract"}
 _C_DIRECTIVES = re.compile(r'^\s*#\s*include\s*"([^"\r\n]+)"', re.MULTILINE)
@@ -78,37 +84,94 @@ def _python_index(source):
     return symbols, imports
 
 
+def _tokenize_script(source):
+    tokens = []
+    pos = 0
+    end = len(source)
+    prev_kind = None
+    prev_text = None
+    prev_end = 0
+    failed_regex_eol = -1
+    while pos < end:
+        match = _JS_TOKENS.search(source, pos)
+        if match is None:
+            break
+        kind = match.lastgroup
+        if kind == "comment":
+            pos = match.end()
+            continue
+        text = match.group()
+        start = match.start()
+        if kind == "punct" and text == "/" and start >= failed_regex_eol:
+            is_postfix_inc_dec = (
+                prev_kind == "punct"
+                and prev_text in "+-"
+                and len(tokens) >= 2
+                and tokens[-2][0] == "punct"
+                and tokens[-2][1] == prev_text
+                and tokens[-2][2] + 1 == tokens[-1][2]
+            )
+            can_start_regex = (
+                prev_kind is None
+                or (prev_kind == "punct" and prev_text in _JS_REGEX_PREV_PUNCT and not is_postfix_inc_dec)
+                or (prev_kind == "punct" and prev_text == "}" and "\n" in source[prev_end:start])
+                or (prev_kind == "name" and prev_text in _JS_REGEX_PREV_KEYWORDS)
+            )
+            if can_start_regex:
+                regex_match = _JS_REGEX.match(source, start)
+                if regex_match is not None:
+                    regex_text = regex_match.group()
+                    tokens.append(("regex", regex_text, start))
+                    prev_kind, prev_text, prev_end = "regex", regex_text, regex_match.end()
+                    pos = regex_match.end()
+                    continue
+                nl = source.find("\n", start)
+                failed_regex_eol = end if nl < 0 else nl
+        tokens.append((kind, text, start))
+        prev_kind, prev_text, prev_end = kind, text, match.end()
+        pos = match.end()
+    return tokens
+
+
 def _script_index(source):
-    tokens = [match for match in _JS_TOKENS.finditer(source) if match.lastgroup != "comment"]
+    tokens = _tokenize_script(source)
     newlines = [match.start() for match in re.finditer("\n", source)]
     imports = []
     symbols = []
-    for i, token in enumerate(tokens):
-        name = token.group()
+    depth = 0
+    for i, (kind, name, start_offset) in enumerate(tokens):
+        if kind == "punct":
+            if name == "{":
+                depth += 1
+            elif name == "}":
+                depth = max(0, depth - 1)
+            continue
+        if kind != "name":
+            continue
         following = tokens[i + 1:i + 3]
-        if name in {"import", "require"} and len(following) == 2 and following[0].group() == "(":
+        if name in {"import", "require"} and len(following) == 2 and following[0][1] == "(":
             candidate = following[1]
         elif name in {"import", "from"} and following:
             candidate = following[0]
         else:
             candidate = None
-        if candidate is not None and candidate.lastgroup == "string":
-            module = candidate.group()[1:-1]
-            if module.startswith(("./", "../")) and "\\" not in module:
+        if candidate is not None and candidate[0] == "string":
+            module = candidate[1][1:-1]
+            if (module in {".", ".."} or module.startswith(("./", "../"))) and "\\" not in module:
                 imports.append([0, module])
         if name not in _JS_DECLARATIONS or not following:
             continue
         identifier = following[0]
-        if name == "function" and identifier.group() == "*" and len(following) == 2:
+        if name == "function" and identifier[1] == "*" and len(following) == 2:
             identifier = following[1]
-        if identifier.lastgroup != "name":
+        if identifier[0] != "name":
             continue
-        line = bisect_left(newlines, token.start())
+        line = bisect_left(newlines, start_offset)
         start = newlines[line - 1] + 1 if line else 0
-        prefix = source[start:token.start()].split()
-        if all(part in _JS_MODIFIERS for part in prefix):
-            kind = "variable" if name in {"const", "let", "var"} else name
-            symbols.append([identifier.group(), kind, line + 1])
+        prefix = source[start:start_offset].split()
+        if all(part in _JS_MODIFIERS for part in prefix) and (depth == 0 or "export" in prefix):
+            symbol_kind = "variable" if name in {"const", "let", "var"} else name
+            symbols.append([identifier[1], symbol_kind, line + 1])
     return symbols, imports
 
 
@@ -204,13 +267,14 @@ def _scan(root, cached):
         status["skipped"] += 1
 
     for folder, dirs, names in os.walk(root, onerror=unreadable):
-        entries_seen += len(dirs) + len(names)
+        dirs[:] = sorted(name for name in dirs if not name.startswith(".") and name not in _SKIP_DIRS)
+        visible_names = [name for name in sorted(names) if not name.startswith(".")]
+        entries_seen += len(dirs) + len(visible_names)
         if entries_seen > _MAX_ENTRIES:
             status["truncated"] = True
             break
-        dirs[:] = sorted(name for name in dirs if not name.startswith(".") and name not in _SKIP_DIRS)
-        for name in sorted(names):
-            if name.startswith(".") or Path(name).suffix not in _LANGUAGES:
+        for name in visible_names:
+            if Path(name).suffix not in _LANGUAGES:
                 continue
             if len(files) >= _MAX_FILES:
                 status["truncated"] = True
@@ -254,12 +318,14 @@ def _index(root, cache_dir):
         files, status = _scan(root, cached)
         if set(files) != set(cached) or status["read"]:
             payload = json.dumps({"schema": _SCHEMA, "files": files}, separators=(",", ":"))
-            if len(payload) <= _MAX_CACHE_BYTES:
-                try:
+            try:
+                if len(payload.encode("utf-8")) <= _MAX_CACHE_BYTES:
                     write_private_text(path, payload)
-                except OSError:
-                    # Index queries can still finish with an unwritable cache directory.
-                    pass
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                # Index queries can still finish with an unwritable cache directory.
+                pass
         return files, status
 
 
@@ -310,7 +376,7 @@ def _script_targets(path, name, candidates):
     if extension in (".js", ".jsx", ".mjs", ".cjs"):
         return candidates.intersection({f"{root}{ext}" for ext in (".ts", ".tsx", ".mts", ".cts")})
     return candidates.intersection({f"{base}{ext}" for ext in _SCRIPT} |
-                                   {posixpath.join(base, f"index{ext}") for ext in _SCRIPT})
+                                   {posixpath.normpath(posixpath.join(base, f"index{ext}")) for ext in _SCRIPT})
 
 
 def _graph(files, paths):

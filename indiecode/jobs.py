@@ -1,7 +1,10 @@
 """Private, durable local queue. An inherited flock prevents overlapping attempts."""
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import os
@@ -15,7 +18,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from .state import STATE, _emit, _redact
+from .state import STATE, _emit, _redact, sanitize_display_text
 from .tools.common import ensure_private_directory, write_private_json
 
 ACTIVE = ("queued", "running", "cancelling")
@@ -24,19 +27,20 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _root():
-    return STATE.HARNESS_HOME.resolve() / "jobs"
+    return STATE.HARNESS_HOME.expanduser().resolve() / "jobs"
 
 
 @contextlib.contextmanager
 def database():
     root = _root()
     ensure_private_directory(root)
-    if root.is_symlink() or root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077:
+    if root.is_symlink() or (hasattr(os, "geteuid") and root.stat().st_uid != os.geteuid()) or root.stat().st_mode & 0o077:
         raise PermissionError(f"private job directory required: {root} (chmod 700)")
     path = root / "queue.sqlite"
-    os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600))
     with contextlib.closing(sqlite3.connect(path, timeout=15, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
         db.execute("""CREATE TABLE IF NOT EXISTS jobs(
           id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT NOT NULL, cwd TEXT NOT NULL,
           attempt INTEGER DEFAULT 0, created REAL, available REAL, updated REAL,
@@ -59,8 +63,10 @@ def _show(row):
     if STATE.JSON_MODE:
         _emit({"type": "job", **_public(row)})
     else:
-        print(f"{row['id']:5} {row['status']:12} attempt {row['attempt']}  "
-              f"{row['cwd']}  {row['detail'] or ''}")
+        status = sanitize_display_text(row["status"], single_line=True)
+        cwd = sanitize_display_text(row["cwd"], single_line=True)
+        detail = sanitize_display_text(row["detail"] or "", single_line=True)
+        print(f"{row['id']:5} {status:12} attempt {row['attempt']}  {cwd}  {detail}")
 
 
 def _python(code):
@@ -72,7 +78,7 @@ def _launch(job):
     subprocess.Popen(_python(f"from indiecode.jobs import run; run({job})"),
                      start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     env={**os.environ, "INDIECODE_HOME": str(STATE.HARNESS_HOME.resolve())})
+                     env={**os.environ, "INDIECODE_HOME": str(STATE.HARNESS_HOME.expanduser().resolve())})
 
 
 def submit(args, prompt):
@@ -127,13 +133,23 @@ def submit(args, prompt):
 
 @contextlib.contextmanager
 def _lease(job):
-    with (_root() / f"{job}.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield None
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(_root() / f"{job}.lock", flags, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield None
+                return
         else:
-            yield lock
+            import msvcrt
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                yield None
+                return
+        yield lock
 
 
 def _verify_workspace(path, expected):
@@ -168,10 +184,13 @@ def _logged_session(job, attempt):
             for line in stream:
                 if stream.tell() > 1024 * 1024:
                     break
-                event = json.loads(line)
-                if event.get("type") == "session" and isinstance(event.get("session_id"), str):
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict) and event.get("type") == "session" and isinstance(event.get("session_id"), str):
                     return event["session_id"]
-    except (OSError, ValueError, AttributeError):
+    except OSError:
         pass
     return None
 
@@ -187,13 +206,42 @@ def _recover(db):
 
 
 def _stop(proc):
-    for sig, delay in ((signal.SIGINT, 3), (signal.SIGKILL, 5)):
+    for force, delay in ((False, 3), (True, 5)):
         if proc.poll() is not None:
             break
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, sig)
-        with contextlib.suppress(subprocess.TimeoutExpired):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGINT)
+            elif force:
+                proc.kill()
+            else:
+                proc.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(delay)
+
+
+@contextlib.contextmanager
+def _stop_signals(stop=None):
+    event = stop if stop is not None else threading.Event()
+    previous = {}
+    if stop is None and threading.current_thread() is threading.main_thread():
+        handler = lambda *_: event.set()
+        for name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, name, None)
+            if sig is not None:
+                previous[sig] = signal.signal(sig, handler)
+    try:
+        yield event
+    finally:
+        for sig, old in previous.items():
+            signal.signal(sig, old)
+
+
+def _child_environment(spec):
+    current = os.environ.get("INDIECODE_ENVIRONMENT", "").strip().lower()
+    if current in ("prod", "production"):
+        return "production"
+    return spec.get("environment", "development")
 
 
 def _trace(job, attempt, start, status):
@@ -206,7 +254,7 @@ def _trace(job, attempt, start, status):
     return {"resourceSpans": [{"scopeSpans": [{"scope": {"name": "indiecode"}, "spans": [span]}]}]}
 
 
-def _attempt(db, row, spec, lock):
+def _attempt(db, row, spec, lock, stop=None):
     job, attempt = row["id"], row["attempt"]
     folder = _root() / str(job)
     ensure_private_directory(folder)
@@ -225,12 +273,13 @@ def _attempt(db, row, spec, lock):
         os.fchmod(out.fileno(), 0o600)
         inp.write(prompt.encode())
         inp.seek(0)
+        popen_kwargs = dict(start_new_session=True, pass_fds=(lock.fileno(),)) if os.name == "posix" else {}
         proc = subprocess.Popen([*_python(f"from indiecode.jobs import _agent; _agent({os.getpid()}, {spec['workspace']!r})"), *flags],
                                 cwd=row["cwd"], stdin=inp, stdout=out, stderr=subprocess.DEVNULL,
-                                env={**os.environ, "INDIECODE_HOME": str(STATE.HARNESS_HOME.resolve()),
+                                env={**os.environ, "INDIECODE_HOME": str(STATE.HARNESS_HOME.expanduser().resolve()),
                                      "INDIECODE_JOB_WORKER": "1", "INDIECODE_CWD": row["cwd"],
-                                     "INDIECODE_ENVIRONMENT": spec["environment"]},
-                                start_new_session=True, pass_fds=(lock.fileno(),))
+                                     "INDIECODE_ENVIRONMENT": _child_environment(spec)},
+                                **popen_kwargs)
         try:
             offset = 0
             while True:
@@ -250,53 +299,70 @@ def _attempt(db, row, spec, lock):
                             break
                         try:
                             event = json.loads(line)
-                        except ValueError:
+                        except (ValueError, RecursionError):
                             continue
-                        if event.get("type") == "session":
+                        if not isinstance(event, dict):
+                            continue
+                        if event.get("type") == "session" and isinstance(event.get("session_id"), str):
                             db.execute("UPDATE jobs SET session=? WHERE id=?", (event["session_id"], job))
                         elif event.get("type") == "error":
-                            detail = event.get("reason")
+                            reason = event.get("reason")
+                            if isinstance(reason, str):
+                                detail = reason
                 if rc is not None:
                     status = "done" if rc == 0 else "failed"
                     break
                 if _get(db, job)["status"] == "cancelling":
                     status = "cancelled"
+                elif stop is not None and stop.is_set():
+                    status, detail = "interrupted", "supervisor terminated"
                 elif now - began >= spec["timeout"]:
                     status = "timed_out"
                 elif spec["idle"] and now - last >= spec["idle"]:
                     status = "stalled"
                 if status:
                     break
-                time.sleep(0.15)
+                if stop is not None:
+                    stop.wait(0.15)
+                else:
+                    time.sleep(0.15)
+        except KeyboardInterrupt:
+            status, detail = "interrupted", "supervisor interrupted"
         finally:
             _stop(proc)
     write_private_json(folder / f"{attempt}.otlp.json", _trace(job, attempt, start, status))
     return status, proc.returncode, detail
 
 
-def run(job):
-    with database() as db:
-        while True:
+def run(job, *, one_attempt=False, stop=None):
+    ran = False
+    with _stop_signals(stop) as stop_evt, database() as db:
+        while not stop_evt.is_set():
             row = _get(db, job)
             if row["status"] != "queued":
-                return
+                return ran
             remaining = row["available"] - time.time()
             if remaining > 0:
-                time.sleep(min(remaining, 1))
+                if one_attempt:
+                    return ran
+                stop_evt.wait(min(remaining, 1))
                 continue
             with _lease(job) as lock:
                 if not lock:
-                    return
+                    return ran
                 if not db.execute("""UPDATE jobs SET status='running',attempt=attempt+1,updated=?
                                    WHERE id=? AND status='queued' AND available<=?""",
                                   (time.time(), job, time.time())).rowcount:
-                    return
+                    return ran
+                ran = True
                 row = _get(db, job)
                 spec = json.loads(row["spec"])
                 try:
                     if "--plan" not in spec["flags"] and STATE.PERMISSIONS.get("mode", STATE.MODE) == "yolo":
                         raise PermissionError("background jobs cannot use yolo mode")
-                    status, code, detail = _attempt(db, row, spec, lock)
+                    status, code, detail = _attempt(db, row, spec, lock, stop=stop_evt)
+                except KeyboardInterrupt:
+                    status, code, detail = "interrupted", 130, "supervisor interrupted"
                 except Exception as exc:
                     status, code, detail = "failed", 1, _redact(exc)[:500]
                 if status == "failed" and code == 1 and row["attempt"] <= spec["retries"]:
@@ -306,8 +372,25 @@ def run(job):
                             updated=?,available=?,exit_code=?,detail=? WHERE id=?""",
                            (status, now, now + 2 ** min(row["attempt"], 5) if status == "queued" else now,
                             code, detail, job))
-            if status != "queued":
-                return
+            if one_attempt or status != "queued":
+                return ran
+    return ran
+
+
+def _drain_log(job, attempt, offset):
+    if attempt <= 0:
+        return offset
+    path = _root() / str(job) / f"{attempt}.jsonl"
+    if path.exists():
+        with path.open("rb") as f:
+            f.seek(offset)
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break
+                offset += len(line)
+                sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+    return offset
 
 
 def _follow(db, job):
@@ -316,17 +399,12 @@ def _follow(db, job):
         _recover(db)
         row = _get(db, job)
         if row["attempt"] != attempt:
+            if attempt > 0:
+                _drain_log(job, attempt, offset)
+            for missed in range(max(1, attempt + 1), row["attempt"]):
+                _drain_log(job, missed, 0)
             attempt, offset = row["attempt"], 0
-        path = _root() / str(job) / f"{attempt}.jsonl"
-        if path.exists():
-            with path.open("rb") as f:
-                f.seek(offset)
-                for line in f:
-                    if not line.endswith(b"\n"):
-                        break
-                    offset += len(line)
-                    sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
+        offset = _drain_log(job, attempt, offset)
         if row["status"] not in ACTIVE:
             _show(row)
             return 0 if row["status"] == "done" else 1
@@ -351,15 +429,27 @@ def cli(argv):
                 _show(row)
             return 0
         if args.action == "work":
-            while True:
-                _recover(db)
-                row = db.execute("SELECT id FROM jobs WHERE status='queued' AND available<=? ORDER BY available LIMIT 1",
-                                 (time.time(),)).fetchone()
-                if row:
-                    run(row["id"])
-                if args.once:
-                    return 0
-                time.sleep(1)
+            with _stop_signals() as stop:
+                while not stop.is_set():
+                    _recover(db)
+                    rows = db.execute(
+                        "SELECT id FROM jobs WHERE status='queued' AND available<=? ORDER BY available, id",
+                        (time.time(),),
+                    ).fetchall()
+                    worked = False
+                    for row in rows:
+                        if stop.is_set():
+                            break
+                        if run(row["id"], one_attempt=True, stop=stop):
+                            worked = True
+                            if args.once:
+                                return 130 if stop.is_set() else 0
+                            break
+                    if args.once:
+                        return 130 if stop.is_set() else 0
+                    if not worked:
+                        stop.wait(1)
+            return 130
         job = args.id
         row = _get(db, job)
         if args.action == "follow":
@@ -375,7 +465,7 @@ def cli(argv):
                 if args.json:
                     _emit({"type": "artifact", "path": str(path), "sha256": digest.hexdigest()})
                 else:
-                    print(digest.hexdigest(), path)
+                    print(digest.hexdigest(), sanitize_display_text(str(path), single_line=True))
             return 0
         if args.action == "cancel":
             db.execute("""UPDATE jobs SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'cancelling' END,

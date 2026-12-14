@@ -1,5 +1,6 @@
 """Private Git storage for team worktrees and patch assembly."""
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -79,9 +80,24 @@ class TeamGit:
             self.remove_worktree(path)
             raise
 
+    def prune_worktrees(self):
+        if self.repo.is_dir():
+            _git(self.repo, "worktree", "prune")
+
     def remove_worktree(self, path):
-        if path.is_dir():
-            _git(self.repo, "worktree", "remove", "--force", str(path))
+        path = Path(path)
+        if not path.exists() and not path.is_symlink():
+            return
+        if path.is_dir() and not path.is_symlink():
+            try:
+                _git(self.repo, "worktree", "remove", "--force", str(path))
+                return
+            except TeamGitError:
+                pass
+            shutil.rmtree(path, ignore_errors=False)
+        else:
+            path.unlink()
+        self.prune_worktrees()
 
     def apply(self, path, patches):
         for source in patches:

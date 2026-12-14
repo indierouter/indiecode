@@ -305,7 +305,14 @@ def confirmation_preview(name: str, args: dict) -> str:
         after = str(args.get("content", ""))
     else:
         edits = args.get("edits")
-        if edits is None and args.get("old_text") is not None:
+        if isinstance(edits, str):
+            try:
+                edits = json.loads(edits)
+            except json.JSONDecodeError:
+                edits = None
+        if isinstance(edits, dict):
+            edits = [edits]
+        if not edits and args.get("old_text") is not None:
             edits = [{"oldText": args.get("old_text", ""),
                       "newText": args.get("new_text", "")}]
         if not isinstance(edits, list):
@@ -316,7 +323,7 @@ def confirmation_preview(name: str, args: dict) -> str:
                 return ""
             old = edit.get("oldText", edit.get("old_text"))
             new = edit.get("newText", edit.get("new_text", ""))
-            if not isinstance(old, str) or after.count(old) != 1:
+            if not isinstance(old, str) or not old or after.count(old) != 1:
                 return "(exact diff unavailable: fuzzy or ambiguous edit)"
             after = after.replace(old, str(new), 1)
     return _diff_preview(before, after, str(p))
@@ -356,12 +363,29 @@ def _edit_snapshot(p: Path, target: Path, *, preview_only: bool = False):
 def _copy_edit_metadata(target: Path, staged: Path, staged_fd: int, info: os.stat_result):
     new_info = os.fstat(staged_fd)
     if hasattr(os, "fchown") and (info.st_uid, info.st_gid) != (new_info.st_uid, new_info.st_gid):
-        os.fchown(staged_fd, info.st_uid, info.st_gid)
+        try:
+            os.fchown(staged_fd, info.st_uid, info.st_gid)
+        except PermissionError:
+            if info.st_gid != new_info.st_gid:
+                try:
+                    os.fchown(staged_fd, -1, info.st_gid)
+                except PermissionError:
+                    pass
     os.chmod(staged, stat.S_IMODE(info.st_mode))
     if hasattr(os, "listxattr"):
-        for name in os.listxattr(target, follow_symlinks=False):
-            value = os.getxattr(target, name, follow_symlinks=False)
-            os.setxattr(staged, name, value, follow_symlinks=False)
+        try:
+            xattrs = os.listxattr(target, follow_symlinks=False)
+        except OSError:
+            xattrs = ()
+        for name in xattrs:
+            is_user = name.startswith("user.") if isinstance(name, str) else name.startswith(b"user.")
+            if not is_user:
+                continue
+            try:
+                value = os.getxattr(target, name, follow_symlinks=False)
+                os.setxattr(staged, name, value, follow_symlinks=False)
+            except OSError:
+                continue
 
 def _replace_file(p: Path, target: Path, info: os.stat_result | None, data: bytes):
     """Stage in a private directory on the same filesystem and recheck before replacing."""
@@ -399,7 +423,10 @@ def tool_write(path: str, content: str) -> str:
         return f"wrote {len(content)} chars to {p} (new file){warn}"
     if previous_digest == digest:
         return f"overwrote {p} ({len(content)} chars) (content unchanged){warn}"
-    preview = _diff_preview(before.decode("utf-8", "replace"), content, str(p))
+    if len(before) > DIFF_MAX_INPUT:
+        preview = "[diff omitted: file exceeds preview size limit]"
+    else:
+        preview = _diff_preview(before.decode("utf-8", "replace"), content, str(p))
     note = f"\n{preview}" if preview else " (content unchanged)"
     return f"overwrote {p} ({len(content)} chars){note}{warn}"
 
@@ -426,7 +453,7 @@ def _normalize_line_with_map(line: str):
         maps.extend([i] * len(nf))
     s = "".join(chars)
     end = len(s)
-    while end > 0 and s[end - 1] in " \t\f\v":
+    while end > 0 and s[end - 1].isspace():
         end -= 1
     s, maps = s[:end], maps[:end]
     def sub(ch):
@@ -442,71 +469,44 @@ def _split_lines_with_endings(content: str):
 
 def _fuzzy_replace(text: str, old: str, new: str):
     """pi-style fuzzy replacement: find normalize(old) in normalize(text),
-    widen to touched lines, preserve unmatched parts of those lines and all
-    untouched lines (including CRLF endings). Returns (new_text, None) or
-    (None, reason)."""
+    map the matched normalized range back to original character offsets, and
+    preserve unmatched parts and line endings (including CRLF). Returns
+    (new_text, None) or (None, reason)."""
     norm_old = normalize_for_fuzzy(old)
     if not norm_old:
         return None, "empty oldText"
     orig_lines = _split_lines_with_endings(text)
-    line_contents = [re.sub(r"(\r\n|\r|\n)$", "", l) for l in orig_lines]
-    endings = [l[len(lc):] for l, lc in zip(orig_lines, line_contents)]
-    norm_contents, maps = [], []
-    for lc in line_contents:
-        nc, m = _normalize_line_with_map(lc)
-        norm_contents.append(nc)
-        maps.append(m)
-    norm_text = "\n".join(norm_contents)
+    if not orig_lines:
+        return None, "not found"
+    norm_parts = []
+    orig_spans = []  # (orig_start, orig_end, line_idx) for each char in norm_text
+    endings = []
+    pos = 0
+    for line_idx, orig_line in enumerate(orig_lines):
+        lc = re.sub(r"(\r\n|\r|\n)$", "", orig_line)
+        ending = orig_line[len(lc):]
+        endings.append(ending)
+        nc, char_map = _normalize_line_with_map(lc)
+        norm_parts.append(nc)
+        for orig_col in char_map:
+            orig_spans.append((pos + orig_col, pos + orig_col + 1, line_idx))
+        if ending:
+            norm_parts.append("\n")
+            orig_spans.append((pos + len(lc), pos + len(orig_line), line_idx))
+        pos += len(orig_line)
+    norm_text = "".join(norm_parts)
     idx = norm_text.find(norm_old)
     if idx == -1:
         return None, "not found"
     if norm_text.find(norm_old, idx + 1) != -1:
         return None, "ambiguous"
     end = idx + len(norm_old)
-    # line spans in normalized text
-    spans, off = [], 0
-    for nc in norm_contents:
-        spans.append((off, off + len(nc)))
-        off += len(nc) + 1
-    def line_of(pos):
-        for i, (s, e) in enumerate(spans):
-            if pos < e:
-                return i
-        return len(spans) - 1
-    start_line = line_of(idx)
-    end_line = line_of(end - 1)
-    # normalized columns of the match within first/last touched lines
-    c1 = idx - spans[start_line][0]
-    c2 = (end - 1) - spans[end_line][0] + 1  # exclusive
-    # map back to original columns
-    orig_c1 = maps[start_line][c1] if maps[start_line] else 0
-    orig_c2 = maps[end_line][c2 - 1] + 1 if maps[end_line] else 0
-    new_lines = new.split("\n")
-    ending = endings[start_line] or "\n"
-    out = []
-    if start_line == end_line:
-        # single line: replace [orig_c1, orig_c2), keep prefix/suffix of the line
-        prefix = line_contents[start_line][:orig_c1]
-        suffix = line_contents[start_line][orig_c2:]
-        if len(new_lines) == 1:
-            out.append(prefix + new_lines[0] + suffix + endings[start_line])
-        else:
-            out.append(prefix + new_lines[0] + ending)
-            for l in new_lines[1:-1]:
-                out.append(l + ending)
-            out.append(new_lines[-1] + suffix + endings[start_line])
-    else:
-        # multi-line: first line keeps its prefix, last line keeps its suffix,
-        # middle original lines are dropped
-        prefix = line_contents[start_line][:orig_c1]
-        suffix = line_contents[end_line][orig_c2:]
-        out.append(prefix + new_lines[0] + ending)
-        for l in new_lines[1:-1]:
-            out.append(l + ending)
-        out.append(new_lines[-1] + suffix + endings[end_line])
-    result = ("".join(orig_lines[:start_line]) + "".join(out)
-              + "".join(orig_lines[end_line + 1:]))
-    return result, None
+    orig_start, _, start_line = orig_spans[idx]
+    _, orig_end, _ = orig_spans[end - 1]
+    ending = endings[start_line] or next((e for e in endings if e), "\n")
+    normalized_new = new.replace("\r\n", "\n").replace("\r", "\n")
+    replacement = ending.join(normalized_new.split("\n"))
+    return text[:orig_start] + replacement + text[orig_end:], None
 
 def _closest_match_hint(text: str, needle: str) -> str:
     """Find the closest matching window in `text` to save a read round-trip on failed edits."""
@@ -610,27 +610,48 @@ def _apply_text_edits(text: str, edits: list) -> tuple[str, int]:
 
 def _kill_process_tree(proc: subprocess.Popen):
     """Terminate a shell and its children; escalate to SIGKILL if needed."""
-    if os.name != "posix" and proc.poll() is not None:
+    if proc.returncode is not None:
+        return
+    if os.name == "posix":
+        # Signal the process group BEFORE reaping proc so proc.pid cannot be
+        # reused by the OS while we signal it.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.wait(timeout=0.5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
         return
     try:
-        if os.name == "posix":
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
+        proc.terminate()
         proc.wait(timeout=0.5)
-    except ProcessLookupError:
         return
     except subprocess.TimeoutExpired:
         pass
-    except OSError:
-        proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
     try:
-        if os.name == "posix":
-            os.killpg(proc.pid, signal.SIGKILL)
-        elif proc.poll() is None:
+        if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=0.5)
-    except (ProcessLookupError, subprocess.TimeoutExpired):
+    except (ProcessLookupError, PermissionError, OSError, subprocess.TimeoutExpired):
         pass
 
 def _sanitized_bash_env() -> dict:
@@ -667,7 +688,7 @@ def _cleanup_bg_jobs():
         jobs = list(_BG_JOBS.values())
     for job in jobs:
         proc = job.get("proc")
-        if proc is not None and (proc.poll() is None or job["reader"].is_alive()):
+        if proc is not None and proc.returncode is None:
             _kill_process_tree(proc)
         job["reader"].join(timeout=0.1)
 
@@ -760,7 +781,7 @@ def tool_jobs(action: str = "list", job_id: str = "", tail_lines: int = 80) -> s
         return "\n".join([f"[{job['id']} {st}]", body or "(no output yet)", *notes])
     if action == "kill":
         proc = job["proc"]
-        if proc.poll() is None or job["reader"].is_alive():
+        if proc.returncode is None:
             _kill_process_tree(proc)
         job["reader"].join(timeout=0.1)
         return f"[{job['id']} stopped (exit {proc.poll()})]"
@@ -865,7 +886,7 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
                     if len(tail) > MAX_BYTES * 2:
                         del tail[:len(tail) - MAX_BYTES * 2]
                     emit_output(data)
-                elif proc.poll() is not None and not reader_thread.is_alive():
+                elif not reader_thread.is_alive() and proc.poll() is not None:
                     break
             while proc.poll() is None and not timed_out and not aborted:
                 if abort_evt is not None and abort_evt.is_set():
@@ -917,7 +938,7 @@ def tool_bash(command: str, timeout: int = BASH_TIMEOUT, background: bool = Fals
     finally:
         stop_reader.set()
         if proc is not None:
-            if proc.poll() is None or reader_thread is not None and reader_thread.is_alive():
+            if proc.returncode is None:
                 _kill_process_tree(proc)
             if proc.stdout is not None:
                 proc.stdout.close()
@@ -979,7 +1000,9 @@ def _capture_search(cmd: list[str], max_results: int, files_only: bool, as_json:
             for chunk in iter(lambda: stream.read(4096), b""):
                 stderr.extend(chunk[:max(0, MAX_BYTES - len(stderr))])
 
-    readers = [threading.Thread(target=target, daemon=True) for target in (capture_rows, capture_errors)]
+    rows_reader = threading.Thread(target=capture_rows, daemon=True)
+    err_reader = threading.Thread(target=capture_errors, daemon=True)
+    readers = [rows_reader, err_reader]
     abort_evt = _tool_context().get("abort_evt")
     deadline = time.monotonic() + BASH_TIMEOUT
     try:
@@ -990,12 +1013,19 @@ def _capture_search(cmd: list[str], max_results: int, files_only: bool, as_json:
                 raise KeyboardInterrupt
             if time.monotonic() >= deadline:
                 raise TimeoutError("search timed out")
-            for reader in readers:
-                reader.join(timeout=0.05)
-            if not any(reader.is_alive() for reader in readers) and proc.poll() is None:
-                time.sleep(0.05)
+            if rows_reader.is_alive():
+                rows_reader.join(timeout=0.05)
+            if capped and not rows_reader.is_alive():
+                _kill_process_tree(proc)
+                err_reader.join(timeout=0.5)
+                break
+            if not rows_reader.is_alive():
+                if err_reader.is_alive():
+                    err_reader.join(timeout=0.05)
+                elif proc.poll() is None:
+                    time.sleep(0.05)
     finally:
-        if proc.poll() is None or any(reader.is_alive() for reader in readers):
+        if proc.returncode is None:
             _kill_process_tree(proc)
         for stream, reader in zip((proc.stdout, proc.stderr), readers):
             if reader.ident is None:
@@ -1035,16 +1065,16 @@ def tool_search(pattern: str, path: str = ".", ignore_case: bool = False,
         cmd.append("-i")
     if not files_only and not as_json:
         for option, count in (("-C", context), ("-B", before), ("-A", after)):
-            if count:
+            if count and count > 0:
                 cmd += [option, str(min(count, MAX_LINES))]
     cmd += ["-m", str(max_results), "-e", pattern, "--", str(target)]
     try:
         returncode, rows, error, capped = _capture_search(cmd, max_results, files_only, as_json)
     except (OSError, ValueError) as e:
         return f"ERROR: {e}"
-    if returncode == 1:
+    if not capped and returncode == 1:
         return "[]" if as_json else "no matches"
-    if returncode != 0 and not rows:
+    if not capped and returncode != 0 and not rows:
         return f"ERROR: {error or f'search exited with status {returncode}'}"
     if as_json:
         return "[" + ", ".join(rows) + "]"
@@ -1054,19 +1084,46 @@ def tool_search(pattern: str, path: str = ".", ignore_case: bool = False,
 
 def tool_ls(path: str = ".") -> str:
     target = _resolve(path)
-    if not target.exists():
+    try:
+        tinfo = target.lstat()
+    except OSError:
         return f"ERROR: no such path: {target}"
-    if target.is_file():
-        return f"{target} ({target.stat().st_size} bytes)"
+    if stat.S_ISLNK(tinfo.st_mode):
+        try:
+            tinfo = target.stat()
+        except OSError:
+            try:
+                return f"{target} -> {os.readlink(target)} (broken symlink)"
+            except OSError:
+                return f"{target} (broken symlink)"
+    if not stat.S_ISDIR(tinfo.st_mode):
+        return f"{target} ({tinfo.st_size} bytes)"
     entries = []
     try:
         for child in sorted(target.iterdir()):
             if child.name.startswith("."):
                 continue
-            if child.is_dir():
+            try:
+                linfo = child.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(linfo.st_mode):
+                try:
+                    sinfo = child.stat()
+                except OSError:
+                    try:
+                        entries.append(f"{child.name} -> {os.readlink(child)} (broken symlink)")
+                    except OSError:
+                        entries.append(f"{child.name} (broken symlink)")
+                else:
+                    if stat.S_ISDIR(sinfo.st_mode):
+                        entries.append(f"{child.name}/")
+                    else:
+                        entries.append(f"{child.name} ({sinfo.st_size}B)")
+            elif stat.S_ISDIR(linfo.st_mode):
                 entries.append(f"{child.name}/")
             else:
-                entries.append(f"{child.name} ({child.stat().st_size}B)")
+                entries.append(f"{child.name} ({linfo.st_size}B)")
     except OSError as e:
         return f"ERROR: {e}"
     return f"{target}:\n" + ("\n".join(entries) or "(empty)")

@@ -11,10 +11,31 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import permissions, providers, sessions
-from .state import STATE, _emit, _log, _redact, __version__
+from . import permissions, policy, providers, sessions
+from .state import STATE, _emit, _log, __version__, sanitize_display_text
 from .tools.common import ToolResult
-from .tools.file_ops import tool_bash
+from .tools.file_ops import _open_regular, tool_bash
+
+_CONFIG_LIMIT = 256 * 1024
+
+
+def _read_regular_bytes(path, limit=_CONFIG_LIMIT):
+    stream, _ = _open_regular(path)
+    with stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"{path} exceeds the {limit} byte limit")
+    return raw
+
+
+def _filter_data(value):
+    if isinstance(value, str):
+        return policy.filter_output(value)
+    if isinstance(value, dict):
+        return {k: _filter_data(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_filter_data(item) for item in value]
+    return value
 
 
 def doctor():
@@ -65,7 +86,6 @@ def doctor():
             add("credentials", "warning", f"{key_env} is unset")
     except (ValueError, OSError, TypeError, AttributeError) as exc:
         add("model", "error", exc)
-    from . import policy
     try:
         policy.require_valid(STATE.CWD)
         add("policy", "ok", policy.active_profile().name)
@@ -75,9 +95,9 @@ def doctor():
     add("permissions", "error" if error else "ok",
         error or STATE.PERMISSIONS.get("mode", STATE.MODE))
     project = STATE.CWD / ".indiecode" / "config.json"
-    if project.is_file():
+    if project.is_file() or project.is_symlink():
         try:
-            check = parse_verification(project.read_bytes())
+            check = parse_verification(_read_regular_bytes(project))
         except (ValueError, OSError) as exc:
             add("project config", "error", exc)
         else:
@@ -135,9 +155,9 @@ def review_prompt(*, staged=False, base=None, patch=None, focus=""):
         if staged:
             argv.append("--cached")
         elif base is not None:
-            ref = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options",
-                                  base + "^{commit}"], cwd=STATE.CWD,
-                                 capture_output=True, text=True, timeout=10)
+            ref = subprocess.run(["git", "-c", "core.fsmonitor=false", "rev-parse", "--verify",
+                                  "--end-of-options", base + "^{commit}"], cwd=STATE.CWD,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
             if ref.returncode:
                 raise ValueError(f"unknown base revision: {base}")
             argv.append(ref.stdout.strip())
@@ -169,12 +189,15 @@ def project_verification():
         return None
     rel = ".indiecode/config.json"
     path = STATE.CWD / rel
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return None
     if not permissions.is_trusted(STATE.CWD):
         _log("[project config skipped: review .indiecode/config.json before /trust]")
         return None
-    raw = path.read_bytes()
+    try:
+        raw = _read_regular_bytes(path)
+    except FileNotFoundError:
+        return None
     approved = STATE.SESSION_CONFIG_HASH
     if not STATE.SESSION_TRUST:
         entry = STATE.TRUST_STORE.get(str(STATE.CWD))
@@ -182,8 +205,7 @@ def project_verification():
         approved = hashes.get(rel) if isinstance(hashes, dict) else None
     if approved != hashlib.sha256(raw).hexdigest():
         raise PermissionError("review .indiecode/config.json and renew project trust")
-    from .policy import verify_extension
-    verify_extension(path, raw)
+    policy.verify_extension(path, raw)
     return parse_verification(raw)
 
 
@@ -211,19 +233,26 @@ def verify(command, timeout):
     if not command.strip():
         raise ValueError("verification command is empty")
     decision, reason = permissions.check_permission("bash", {"command": command})
-    if decision == "deny" or (decision == "ask" and permissions.confirm(reason) != "yes"):
+    if decision == "ask":
+        safe_cmd = sanitize_display_text(policy.filter_output(command))
+        safe_reason = sanitize_display_text(policy.filter_output(reason))
+        if permissions.confirm(f"allow verification command ({safe_reason})?\n  $ {safe_cmd}") != "yes":
+            raise PermissionError(reason)
+    elif decision == "deny":
         raise PermissionError(reason)
     output = tool_bash(command, timeout=timeout)
     result = output if isinstance(output, ToolResult) else ToolResult.from_text(output, tool="bash")
-    event = {"type": "verification", "ok": result.ok, "output": result.text,
+    filtered = policy.filter_output(result.text)
+    event = {"type": "verification", "ok": result.ok, "output": filtered,
              "exit_code": result.metadata.get("exit_code")}
     if STATE.JSON_MODE:
         _emit(event)
     elif STATE.TUI is not None:
-        _log("[verification passed]" if result.ok else "[verification failed]\n" + result.text[-2000:])
+        _log("[verification passed]" if result.ok else
+             "[verification failed]\n" + sanitize_display_text(filtered[-2000:]))
     else:
-        print(_redact(result.text), file=sys.stderr)
-    verification_detail.set("\n" + _redact(result.text[-4000:]) if not result.ok else "")
+        print(sanitize_display_text(filtered), file=sys.stderr)
+    verification_detail.set("\n" + filtered[-4000:] if not result.ok else "")
     return result.ok
 
 
@@ -269,19 +298,24 @@ def local_cli(argv):
             return 0 if verify(args.command, args.timeout) else 4
         data = doctor() if cmd == "doctor" else inspect_host(args.section)
         if args.json:
-            print(json.dumps(data))
+            _emit(_filter_data(data))
         elif cmd == "doctor":
             for check in data["checks"]:
-                print(f"{check['status']:8} {check['name']:18} {check['detail']}")
+                status = sanitize_display_text(policy.filter_output(check["status"]))
+                name = sanitize_display_text(policy.filter_output(check["name"]))
+                detail = sanitize_display_text(policy.filter_output(check["detail"]))
+                print(f"{status:8} {name:18} {detail}")
         else:
             for name, fields in data.items():
-                print(name)
+                print(sanitize_display_text(policy.filter_output(name)))
                 for key, value in fields.items():
-                    print(f"  {key:22} {value}")
+                    val = sanitize_display_text(policy.filter_output(value))
+                    print(f"  {sanitize_display_text(key):22} {val}")
         return 0 if data.get("ok", True) else 1
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        message = policy.filter_output(str(exc))
         if args.json:
-            _emit({"type": "error", "error": str(exc)})
+            _emit({"type": "error", "error": message})
         else:
-            print(_redact(exc), file=sys.stderr)
+            print(sanitize_display_text(message), file=sys.stderr)
         return 3 if isinstance(exc, PermissionError) else 1

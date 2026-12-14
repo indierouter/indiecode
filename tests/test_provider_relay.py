@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -88,6 +90,87 @@ class RelayTests(unittest.TestCase):
                 finally:
                     worker.close()
                 self.assertFalse(path.exists())
+
+    def test_relay_forwards_retry_control_headers(self):
+        with tempfile.TemporaryDirectory() as tmp, provider_server([
+            (429, "application/json", {"error": "slow down"},
+             {"Retry-After": "7", "x-should-retry": "true", "X-Internal-Secret": "do-not-leak"}),
+            (500, "application/json", {"error": "fatal"},
+             {"x-should-retry": "false"}),
+        ]) as (url, _requests):
+            policy = _policy(Path(tmp))
+            worker = policy.worker(str(policy.workspace), "edit", None, 5)
+            entry = dict(base_url=url, model="fixture", api_key="k", api="anthropic")
+            run = Run("test", "prompt", str(policy.workspace), sandbox=policy)
+            with patch.multiple(STATE, PROVIDERS={"env": entry}, ACTIVE_PROVIDER="env",
+                                ACTIVE_MODEL_OVERRIDE=""):
+                _sandbox_payload(run, worker)
+            try:
+                for expected_status, expected_ra, expected_retry in ((429, "7", "true"), (500, None, "false")):
+                    conn = provider_relay.WorkerConnection(3, str(worker.relay.path))
+                    try:
+                        conn.request("POST", "/v1/messages", json.dumps({"model": "fixture"}))
+                        with conn.getresponse() as resp:
+                            resp.read()
+                            self.assertEqual(resp.status, expected_status)
+                            self.assertEqual(resp.getheader("Retry-After"), expected_ra)
+                            self.assertEqual(resp.getheader("x-should-retry"), expected_retry)
+                            self.assertIsNone(resp.getheader("X-Internal-Secret"))
+                    finally:
+                        conn.close()
+            finally:
+                worker.close()
+
+    def test_relay_close_aborts_inflight_connection_without_cleanup_race(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def stalled_upstream(out):
+            entered.set()
+            release.wait(timeout=5)
+            try:
+                out.write(b'{"ok":true}')
+            except OSError:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, provider_server([
+            (200, "application/json", stalled_upstream),
+        ]) as (url, _requests):
+            relay = provider_relay.ProviderRelay(
+                {"base_url": url, "model": "fixture", "api_key": "k", "api": "openai"},
+                timeout=10, uid=os.geteuid(),
+            )
+            relay_dir = Path(relay.directory.name)
+            client_done = threading.Event()
+
+            def client_request():
+                conn = provider_relay.WorkerConnection(10, str(relay.path))
+                try:
+                    conn.request("POST", "/v1/chat/completions", json.dumps({"model": "fixture"}))
+                    with conn.getresponse() as resp:
+                        resp.read()
+                except Exception:
+                    pass
+                finally:
+                    conn.close()
+                    client_done.set()
+
+            thread = threading.Thread(target=client_request, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(timeout=3))
+                started = time.monotonic()
+                relay.close()
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2.0)
+                self.assertFalse(relay.thread.is_alive())
+                self.assertFalse(relay.path.exists())
+                self.assertFalse(relay_dir.exists())
+                self.assertTrue(client_done.wait(timeout=3))
+            finally:
+                release.set()
+                relay.close()
+                thread.join(timeout=2)
 
 
 if os.environ.get("TEST_DOCKER_IMAGE"):

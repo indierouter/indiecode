@@ -7,6 +7,7 @@ const { EventEmitter } = require('node:events');
 const MAX_REQUEST = 1024 * 1024;
 const MAX_RESPONSE = 8 * 1024 * 1024;
 const FINISHED = new Set(['done', 'error', 'aborted', 'ack', 'status', 'closed']);
+const RESUME_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
 class Connection extends EventEmitter {
   constructor(executable, cwd, { plan = true, resume } = {}) {
@@ -20,12 +21,18 @@ class Connection extends EventEmitter {
     this.disposed = false;
     const args = ['--rpc', '--no-extensions', '--cwd', cwd];
     if (plan) args.push('--plan');
-    if (resume) args.push('--resume', resume);
+    if (resume !== undefined && resume !== null) {
+      if (typeof resume !== 'string' || !RESUME_ID.test(resume)) {
+        throw new Error('Invalid Indiecode session ID');
+      }
+      args.push(`--resume=${resume}`);
+    }
     this.child = spawn(executable, args, { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.ready = new Promise((resolve, reject) => {
       this.resolveReady = resolve;
       this.rejectReady = reject;
     });
+    this.ready.catch(() => {});
     this.startup = setTimeout(() => this.fail(new Error('Indiecode did not become ready within 15 seconds')), 15000);
     this.child.stdout.on('data', chunk => this.receive(chunk));
     this.child.stderr.setEncoding('utf8');
@@ -130,7 +137,7 @@ class Connection extends EventEmitter {
       this.child.stdin.write(`${JSON.stringify({ id: ++this.sequence, method: 'abort', target: this.active })}\n`);
     }
     this.child.stdin.end();
-    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
+    if (!this.child.pid || this.child.exitCode !== null || this.child.signalCode !== null) return;
     const timer = setTimeout(() => this.child.kill('SIGKILL'), 3000);
     timer.unref();
     this.child.once('close', () => clearTimeout(timer));

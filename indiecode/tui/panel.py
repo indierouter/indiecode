@@ -65,10 +65,12 @@ def shortcuts(home):
     except (OSError, ValueError):
         return {}
     allowed = ("palette", "files", "history", "sessions", "context", "status")
+    occupied = {"alt-p", "alt-n"}
     if not isinstance(values, dict):
         return {}
     return {("alt", key[4:].encode("ascii")): action for key, action in values.items()
-            if len(key) == 5 and key.startswith("alt-") and "a" <= key[4] <= "z" and action in allowed}
+            if isinstance(key, str) and len(key) == 5 and key.startswith("alt-")
+            and "a" <= key[4] <= "z" and key not in occupied and action in allowed}
 
 
 def split_diff(lines, width):

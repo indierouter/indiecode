@@ -35,12 +35,15 @@ function activate(context) {
     client.on('event', event => {
       if (!event) return;
       if (event.type === 'content_delta' && typeof event.text === 'string') {
-        client.streamed = true;
-        output.append(event.text);
+        if (event.text) {
+          client.streamed = true;
+          output.append(event.text);
+        }
       } else if (event.type === 'tool_call') {
+        client.streamed = false;
         output.appendLine(`\n[tool ${event.name}]`);
       } else if (event.type === 'verification') {
-        output.appendLine(`\n[verification ${event.ok ? 'passed' : 'failed'}]`);
+        output.appendLine(`\n[verification ${event.ok === true ? 'passed' : 'failed'}]`);
       }
     });
     return client;
@@ -79,9 +82,14 @@ function activate(context) {
     output.show(true);
     output.appendLine(`\n[${folder.name} · ${client.session}]`);
     const reply = await client.request('prompt', { text: text + selection });
-    if (reply.type === 'aborted') output.appendLine('\n[aborted]');
-    else if (client.streamed) output.appendLine('\n[done]');
-    else output.appendLine(reply.result || '[done]');
+    if (reply.type === 'aborted') {
+      output.appendLine('\n[aborted]');
+    } else {
+      if (!client.streamed && typeof reply.result === 'string' && reply.result) {
+        output.append(reply.result);
+      }
+      output.appendLine('\n[done]');
+    }
   }
 
   register('prompt', () => prompt(false));
@@ -113,7 +121,10 @@ function activate(context) {
   register('resume', async () => {
     const folder = await workspace(vscode.window.activeTextEditor);
     if (!folder) return;
-    if (sessions.has(folder.uri.fsPath)) throw new Error('Close the current session before resuming a saved session');
+    const existing = sessions.get(folder.uri.fsPath);
+    if (existing && !existing.failure && !existing.disposed) {
+      throw new Error('Close the current session before resuming a saved session');
+    }
     const id = await vscode.window.showInputBox({ title: 'Indiecode session ID', prompt: 'See /sessions in the terminal' });
     if (!id?.trim()) return;
     const client = connection(folder, id.trim());

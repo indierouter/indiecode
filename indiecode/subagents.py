@@ -242,7 +242,7 @@ def _truncate_report(text: str) -> str:
 def tool_task(prompt: str, name: str | None = None, model: str | None = None,
               tools: list | None = None, max_rounds: int | None = None) -> str:
     """Run a named (or anonymous) subagent to completion and return its report."""
-    from . import core as _core
+    from . import core as _core, permissions as _permissions
     display, prof_model, prof_tools, prof_rounds = _resolve_subagent_config(
         name, model, tools, max_rounds, reserve=True)
     resolved = resolve_model(prof_model)
@@ -250,6 +250,8 @@ def tool_task(prompt: str, name: str | None = None, model: str | None = None,
     allowed = set(prof_tools) if prof_tools is not None else set(SUBAGENT_TOOLS)
     allowed &= SUBAGENT_TOOLS | set(capabilities.tools)
     allowed.discard("task")  # recursion can deadlock the admission semaphore
+    if STATE.PERMISSIONS.get("mode", STATE.MODE) == "plan":
+        allowed &= _permissions.READ_ONLY_TOOLS
     schemas = [s for s in capabilities.schemas if s["function"]["name"] in allowed]
     ensure_private_directory(STATE.SPOOL_DIR)
     scratch_dir = Path(tempfile.mkdtemp(dir=STATE.SPOOL_DIR,

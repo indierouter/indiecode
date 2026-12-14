@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from .providers import UsageStats
-from .state import STATE, _log
+from .state import BUILTIN_PROVIDERS, STATE, _log
 from .tools.common import ensure_private_directory, file_lock
 
 try:
@@ -36,10 +36,31 @@ CKPT_KEEP = 20            # refs retained per session (older refs deleted;
 _CKPT_SEQ = 0             # per-process turn counter
 _CKPT_SEQ_LOCK = threading.Lock()
 
+def _sanitized_git_env(env_extra: dict | None = None) -> dict:
+    """Build subprocess env for git. Strips API keys and dangerous diff env hooks."""
+    env = dict(os.environ)
+    for k in ("INDIECODE_SERVER_API_KEY", "INDIECODE_WORKER_PROMPT",
+              "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS"):
+        env.pop(k, None)
+    if not STATE.BASH_INHERIT_API_KEYS:
+        strip_vars = {"INDIECODE_API_KEY", "HARNESS_API_KEY"}
+        for cfg in BUILTIN_PROVIDERS.values():
+            if cfg.get("api_key_env"):
+                strip_vars.add(cfg["api_key_env"])
+        for cfg in STATE.PROVIDERS.values():
+            if cfg.get("api_key_env"):
+                strip_vars.add(cfg["api_key_env"])
+        for k in strip_vars:
+            env.pop(k, None)
+    if env_extra:
+        env.update(env_extra)
+    return env
+
 def _git(args: list, cwd, env_extra: dict | None = None) -> subprocess.CompletedProcess:
-    env = {**os.environ, **(env_extra or {})}
-    result = subprocess.run(["git", *args], cwd=str(cwd), stdin=subprocess.DEVNULL,
-                            capture_output=True, env=env, timeout=30)
+    env = _sanitized_git_env(env_extra)
+    result = subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "-c", "diff.external=", *args],
+        cwd=str(cwd), stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=30)
     result.stdout = result.stdout.decode("utf-8", "surrogateescape")
     result.stderr = result.stderr.decode("utf-8", "surrogateescape")
     return result
@@ -66,7 +87,7 @@ def _scratch(root: Path):
     with tempfile.TemporaryDirectory(prefix="indiecode-scratch-", dir=_git_dir(root)) as tmp:
         yield {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
 
-def git_checkpoint(stem: str, seq: int, cwd=None) -> str | None:
+def git_checkpoint(stem: str, seq: int, cwd=None, *, keep_ref: str | None = None) -> str | None:
     """Snapshot the tree and publish a unique, chronologically sortable ref."""
     cwd = cwd or STATE.CWD
     if not STATE.CHECKPOINTS_ENABLED:
@@ -108,7 +129,7 @@ def git_checkpoint(stem: str, seq: int, cwd=None) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     try:
-        _ckpt_retire_old(root, stem)
+        _ckpt_retire_old(root, stem, keep_ref=keep_ref, new_ref=ref)
     except (OSError, subprocess.SubprocessError):
         pass
     return ref
@@ -126,10 +147,19 @@ def ckpt_refs(stem: str, cwd=None) -> list:
         return []
     return sorted(l for l in r.stdout.splitlines() if l.strip()) if r.returncode == 0 else []
 
-def _ckpt_retire_old(root: Path, stem: str):
+def _ckpt_retire_old(root: Path, stem: str, keep_ref: str | None = None, new_ref: str | None = None):
     refs = ckpt_refs(stem, cwd=root)
-    for old in refs[:-CKPT_KEEP] if len(refs) > CKPT_KEEP else []:
+    excess = len(refs) - CKPT_KEEP
+    if excess <= 0:
+        return
+    protected = {r for r in (keep_ref, new_ref) if r}
+    for old in refs:
+        if excess <= 0:
+            break
+        if old in protected:
+            continue
         _git(["update-ref", "-d", old], root)
+        excess -= 1
 
 def _tree_paths(root: Path, ref: str) -> dict[str, str]:
     tree = _git(["ls-tree", "-r", "-z", ref], root)
@@ -200,7 +230,7 @@ def _checkout_tree(root: Path, commit: str):
         if checked_out.returncode != 0:
             raise OSError(checked_out.stderr.strip() or "cannot check out the checkpoint tree")
 
-def _restore_and_publish(root: Path, commit: str, pre: str, new_paths: list, publish):
+def _restore_and_publish(root: Path, commit: str, pre: str, new_paths: list, publish, rollback=None):
     """Restore the tree and publish the session journal under the same lock."""
     for rel in new_paths:
         if os.path.lexists(root / rel):
@@ -209,6 +239,7 @@ def _restore_and_publish(root: Path, commit: str, pre: str, new_paths: list, pub
         _checkout_tree(root, commit)
         publish(pre)
     except (OSError, subprocess.SubprocessError, KeyboardInterrupt) as e:
+        tree_err = None
         try:
             _checkout_tree(root, pre)
             for rel in new_paths:
@@ -216,10 +247,17 @@ def _restore_and_publish(root: Path, commit: str, pre: str, new_paths: list, pub
                 if os.path.lexists(path):
                     _remove_extra(root, rel, _extra_stat(path.lstat()))
         except (OSError, subprocess.SubprocessError) as recovery:
-            raise OSError(f"{e}. Restoring the safety checkpoint also failed ({recovery})") from e
+            tree_err = recovery
+        if rollback is not None:
+            try:
+                rollback()
+            except OSError as rb_err:
+                tree_err = tree_err or rb_err
+        if tree_err is not None:
+            raise OSError(f"{e}. Restoring the safety checkpoint also failed ({tree_err})") from e
         raise OSError(f"{str(e) or 'interrupted'}. Restored the pre-rewind working tree") from e
 
-def git_rewind(ref: str, cwd=None, hard: bool = False, *, publish=None) -> str:
+def git_rewind(ref: str, cwd=None, hard: bool = False, *, publish=None, rollback=None) -> str:
     """Restore working-tree files from a checkpoint ref (scratch index +
     checkout-index; the user's index/HEAD stay untouched). Files created after
     the checkpoint are kept and reported. Takes a pre-rewind safety checkpoint
@@ -239,17 +277,22 @@ def git_rewind(ref: str, cwd=None, hard: bool = False, *, publish=None) -> str:
             _check_checkout_paths(root, snap)
             stem = (ref[len(CKPT_REF_PREFIX) + 1:].partition("/")[0]
                     if ref.startswith(CKPT_REF_PREFIX + "/") else "rewind")
-            pre = git_checkpoint(stem, 9999, cwd=root)
+            pre = git_checkpoint(stem, 9999, cwd=root, keep_ref=ref)
             if not pre:
                 return "ERROR: rewind requires a pre-rewind safety checkpoint"
             saved = _tree_paths(root, pre)
             extras = sorted(saved.keys() - snap.keys())
-            versions = {rel: _extra_stat((root / rel).lstat()) for rel in extras} if hard else {}
+            versions = ({rel: _extra_stat((root / rel).lstat())
+                         for rel in extras if saved[rel] != "160000"} if hard else {})
+            kept_gitlinks = [rel for rel in extras if saved[rel] == "160000"] if hard else []
+            new_paths = sorted(rel for rel in snap.keys() - saved.keys() if snap[rel] != "160000")
+            for rel in new_paths:
+                if os.path.lexists(root / rel):
+                    raise OSError(f"the safety checkpoint did not capture {root / rel}")
             if publish is None:
                 _checkout_tree(root, commit)
             else:
-                new_paths = sorted(rel for rel in snap.keys() - saved.keys() if snap[rel] != "160000")
-                _restore_and_publish(root, commit, pre, new_paths, publish)
+                _restore_and_publish(root, commit, pre, new_paths, publish, rollback=rollback)
             failed = []
             for rel, version in versions.items():
                 try:
@@ -263,9 +306,12 @@ def git_rewind(ref: str, cwd=None, hard: bool = False, *, publish=None) -> str:
         return (f"ERROR: restored {ref} but could not delete {len(failed)} file(s): "
                 + "; ".join(failed[:10]) + f"\n(pre-rewind state saved as {pre})")
     msg = [f"rewound working tree to {ref}" +
-           (f" (hard: deleted {len(extras)} post-checkpoint file(s))" if hard else ""),
+           (f" (hard: deleted {len(versions)} post-checkpoint file(s))" if hard else ""),
            f"(pre-rewind state saved as {pre})"]
     if hard:
+        if kept_gitlinks:
+            shown = ", ".join(kept_gitlinks[:10]) + (" …" if len(kept_gitlinks) > 10 else "")
+            msg.append(f"kept {len(kept_gitlinks)} submodule/gitlink(s) (NOT deleted): {shown}")
         return "\n".join(msg)
     if extras:
         shown = ", ".join(extras[:10]) + (" …" if len(extras) > 10 else "")
@@ -373,6 +419,27 @@ def _claim_session_lock(path: Path):
         raise RuntimeError(f"session is active: {path}") from e
     finally:
         Path(name).unlink(missing_ok=True)
+
+def _unlink_stale_lock(lock: Path) -> bool:
+    """Safely remove a stale session .lock file if its owning PID is no longer alive."""
+    try:
+        with file_lock(lock):
+            with _open_session_lock(lock) as existing:
+                if fcntl is not None:
+                    fcntl.flock(existing, fcntl.LOCK_EX)
+                info = os.fstat(existing.fileno())
+                if not os.path.samestat(info, lock.lstat()):
+                    return False
+                try:
+                    pid = int(existing.read(32).strip())
+                except ValueError:
+                    pid = 0
+                if _pid_alive(pid):
+                    return False
+                lock.unlink()
+                return True
+    except OSError:
+        return False
 
 def _session_records(path: Path, stop: int | None = None):
     with path.open("rb") as f:
@@ -553,6 +620,60 @@ class Session:
                 return "ERROR: full rewind requires checkpoints to be enabled", False
             backup = self._new_path()
             replacement = new_fp = None
+            published = publish_succeeded = committed = False
+            restored = None
+
+            def _journal_replaced() -> bool:
+                if published:
+                    return True
+                if new_fp is None:
+                    return False
+                try:
+                    return os.path.samestat(os.fstat(new_fp.fileno()), self.path.lstat())
+                except OSError:
+                    return False
+
+            def _restore_journal():
+                nonlocal published, publish_succeeded
+                if not _journal_replaced():
+                    return
+                rfd, rname = tempfile.mkstemp(prefix=".indiecode-rewind-restore-", dir=self.path.parent)
+                rpath = Path(rname)
+                rfp = None
+                try:
+                    with os.fdopen(rfd, "wb") as dst, backup.open("rb") as src:
+                        shutil.copyfileobj(src, dst)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    rfp = rpath.open("a", encoding="utf-8")
+                    os.replace(rpath, self.path)
+                    old_fp, self._fp, rfp = self._fp, rfp, None
+                    published = False
+                    publish_succeeded = False
+                    try:
+                        old_fp.close()
+                    except OSError:
+                        pass
+                finally:
+                    if rfp is not None:
+                        rfp.close()
+                    rpath.unlink(missing_ok=True)
+
+            def _commit_session():
+                nonlocal new_fp, committed
+                if committed or new_fp is None or restored is None:
+                    return
+                old_fp, self._fp, new_fp = self._fp, new_fp, None
+                self.messages[:] = restored
+                self.todo_state = []
+                self._pending_prompt = None
+                self._separate_line = False
+                committed = True
+                try:
+                    old_fp.close()
+                except OSError:
+                    pass
+
             try:
                 restored = load_session(self.path, stop=boundary)
                 self._prepare_rewind_backup(backup, boundary)
@@ -574,31 +695,41 @@ class Session:
                 new_fp = replacement.open("a", encoding="utf-8")
 
                 def publish(safety_ref):
+                    nonlocal published, publish_succeeded
                     record = {"type": "conversation_rewind", "ref": ref, "safety_ref": safety_ref,
                               "conversation_offset": boundary, "backup_session": backup.stem}
                     new_fp.write(json.dumps(record, ensure_ascii=False) + "\n")
                     new_fp.flush()
                     os.fsync(new_fp.fileno())
                     os.replace(replacement, self.path)
+                    published = True
+                    publish_succeeded = True
 
-                result = git_rewind(ref, cwd=root, publish=publish)
+                result = git_rewind(ref, cwd=root, publish=publish, rollback=_restore_journal)
                 backup_message = f"Pre-rewind conversation saved as session {backup.stem}."
                 if result.startswith("ERROR:"):
+                    try:
+                        _restore_journal()
+                    except OSError as restore_err:
+                        return (f"{result}\nERROR: restoring pre-rewind conversation journal also failed "
+                                f"({restore_err})\n{backup_message}"), False
                     return f"{result}\n{backup_message}", False
-                old_fp, self._fp, new_fp = self._fp, new_fp, None
-                self.messages[:] = restored
-                self.todo_state = []
-                self._pending_prompt = None
-                self._separate_line = False
-                try:
-                    old_fp.close()
-                except OSError:
-                    pass
+                _commit_session()
                 return (f"{result}\nRewound conversation to before the selected turn.\n"
                         f"{backup_message}", True)
             except (OSError, ValueError, RuntimeError, RecursionError) as e:
                 backup_message = f"\nPre-rewind conversation saved as session {backup.stem}." if backup.exists() else ""
                 return f"ERROR: cannot prepare conversation rewind ({e}){backup_message}", False
+            except BaseException:
+                if not committed and _journal_replaced():
+                    if publish_succeeded:
+                        _commit_session()
+                    else:
+                        try:
+                            _restore_journal()
+                        except OSError:
+                            pass
+                raise
             finally:
                 if new_fp is not None:
                     new_fp.close()
@@ -679,8 +810,19 @@ def load_session(path: Path, *, stop: int | None = None) -> list:
 def list_sessions() -> list:
     if not STATE.SESSION_DIR.exists():
         return []
-    return sorted(STATE.SESSION_DIR.glob("*.jsonl"),
-                  key=lambda p: (p.stat().st_mtime, p.name))
+    items = []
+    try:
+        candidates = list(STATE.SESSION_DIR.glob("*.jsonl"))
+    except OSError:
+        return []
+    for p in candidates:
+        try:
+            mtime = p.stat().st_mtime
+        except (FileNotFoundError, OSError):
+            continue
+        items.append((mtime, p.name, p))
+    items.sort()
+    return [p for _, _, p in items]
 
 def find_session(ref: str | None) -> Path | None:
     sessions = list_sessions()
@@ -720,6 +862,7 @@ def gc_state(days: int = 30, current: Path | None = None,
     evict the oldest unlocked files first while preserving `current`."""
     cutoff = time.time() - max(1, days) * 86400
     current = Path(current) if current is not None else None
+    current_lock = _session_lock_path(current) if current is not None else None
     if not max_sessions:
         try:
             max_sessions = int(os.environ.get("INDIECODE_GC_MAX_SESSIONS", "0") or 0)
@@ -736,6 +879,10 @@ def gc_state(days: int = 30, current: Path | None = None,
             if directory == STATE.SESSION_DIR and p.suffix == ".jsonl":
                 _delete_session_checkpoints(p)
             p.unlink()
+            if directory == STATE.SESSION_DIR and p.suffix == ".jsonl":
+                lock = _session_lock_path(p)
+                if lock != current_lock:
+                    _unlink_stale_lock(lock)
             return True
         except OSError:
             return False
@@ -744,11 +891,17 @@ def gc_state(days: int = 30, current: Path | None = None,
     for directory in (STATE.SESSION_DIR, STATE.SPOOL_DIR):
         removed = 0
         if directory.exists():
-            # Pass 1: age-based pruning
+            # Pass 1: age-based pruning (and stale .lock cleanup)
             survivors = []
             for p in directory.iterdir():
                 try:
-                    if p.name.startswith(".") or (directory == STATE.SESSION_DIR and p.suffix != ".jsonl"):
+                    if p.name.startswith("."):
+                        continue
+                    if directory == STATE.SESSION_DIR and p.suffix == ".lock":
+                        if p != current_lock and stat.S_ISREG(p.lstat().st_mode):
+                            _unlink_stale_lock(p)
+                        continue
+                    if directory == STATE.SESSION_DIR and p.suffix != ".jsonl":
                         continue
                     st = p.lstat()
                     if not stat.S_ISREG(st.st_mode):
@@ -813,21 +966,29 @@ def cmd_sessions(arg: str, current: "Session") -> str:
         detail = f"older than {max(1, days)}d" + (f", {', '.join(extra)}" if extra else "")
         return f"removed {ns} old session(s) and {nb} old spool file(s) ({detail})"
     if parts and parts[0] == "export":
-        if len(parts) != 2:
+        raw_path = arg.lstrip()[len("export"):].strip()
+        if not raw_path:
             return "usage: /sessions export PATH"
-        target = Path(parts[1]).expanduser()
-        if target.resolve() == current.path.resolve() or target.resolve() == current._lock.resolve():
-            return "ERROR: export destination is in use by the current session"
-        current.sync()
-        fd, temp_name = tempfile.mkstemp(prefix=".indiecode-export-", dir=target.parent)
+        target = Path(raw_path).expanduser()
+        if not target.is_absolute():
+            target = STATE.CWD / target
+        temp_name = None
         try:
+            resolved = target.resolve()
+            if resolved == current.path.resolve() or resolved == current._lock.resolve():
+                return "ERROR: export destination is in use by the current session"
+            current.sync()
+            fd, temp_name = tempfile.mkstemp(prefix=".indiecode-export-", dir=target.parent)
             with os.fdopen(fd, "wb") as destination, current.path.open("rb") as source:
                 shutil.copyfileobj(source, destination)
                 destination.flush()
                 os.fsync(destination.fileno())
             os.replace(temp_name, target)
+        except OSError as e:
+            return f"ERROR: cannot export session: {e}"
         finally:
-            Path(temp_name).unlink(missing_ok=True)
+            if temp_name is not None:
+                Path(temp_name).unlink(missing_ok=True)
         return f"exported current session to {target}"
     if parts and parts[0] == "search":
         needle = " ".join(parts[1:]).casefold()
@@ -847,13 +1008,17 @@ def cmd_sessions(arg: str, current: "Session") -> str:
         return "no saved sessions"
     lines = ["sessions (newest last; resume: --resume ID):"]
     for p in sessions[-20:]:
+        try:
+            st = p.stat()
+        except (FileNotFoundError, OSError):
+            continue
         marker = " ← current" if p == current.path else ""
-        stamp = datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-        lines.append(f"  {p.stem}  {stamp}  {p.stat().st_size}B{marker}")
+        stamp = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+        lines.append(f"  {p.stem}  {stamp}  {st.st_size}B{marker}")
     lines.append("switch: /sessions ID · search: /sessions search TEXT · " +
                          "export: /sessions export PATH · gc: /sessions gc [days=30]")
     return "\n".join(lines)
 
 
 
-__all__ = [n for n in globals() if not n.startswith("__") and n not in {"json", "os", "shutil", "subprocess", "time", "datetime", "timezone", "Path", "STATE", "_log"}]
+__all__ = [n for n in globals() if not n.startswith("__") and n not in {"json", "os", "shutil", "subprocess", "time", "datetime", "timezone", "Path", "STATE", "BUILTIN_PROVIDERS", "_log"}]

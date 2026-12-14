@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -129,6 +130,64 @@ class ProviderTests(unittest.TestCase):
                 release.set()
                 httpd.shutdown()
                 server_thread.join(timeout=2)
+
+    def test_post_json_respects_uppercase_and_all_proxy_env_vars(self):
+        for var in ("HTTPS_PROXY", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+            with (self.subTest(var=var),
+                  patch.dict(os.environ, {var: "http://proxy.invalid:8080"}, clear=True),
+                  patch.object(providers.urllib.request, "urlopen", return_value="via-urllib") as urlopen,
+                  patch.object(providers, "_checkout_http_conn",
+                               side_effect=AssertionError("should use urllib when proxy is set"))):
+                result = providers._post_json({"a": 1}, "https://api.example/v1/chat/completions", {}, 5)
+                self.assertEqual(result, "via-urllib")
+                self.assertEqual(urlopen.call_count, 1)
+
+        # Worker relay socket host must still bypass proxy environment variables.
+        class DummyResp:
+            status = 200
+            reason = "OK"
+            headers = {}
+            will_close = True
+            def close(self): pass
+        class DummyConn:
+            sock = None
+            def request(self, *args, **kwargs): pass
+            def getresponse(self): return DummyResp()
+            def close(self): pass
+        with (patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:8080"}, clear=True),
+              patch.object(providers.urllib.request, "urlopen",
+                           side_effect=AssertionError("worker relay must bypass proxy")),
+              patch.object(providers, "_checkout_http_conn",
+                           return_value=(("http", "indiecode-worker.invalid", 80), DummyConn(), False))):
+            resp = providers._post_json({"a": 1}, "http://indiecode-worker.invalid/v1/chat/completions", {}, 5)
+            resp.close()
+
+    def test_usage_stats_clamps_malformed_cache_counts(self):
+        with patch.object(STATE, "MODEL_PRICES_PER_M", {"claude": (3.0, 15.0)}):
+            stats = providers.UsageStats()
+            stats.add({"prompt_tokens": 100, "completion_tokens": 10, "cache_read_input_tokens": 500}, "claude")
+            self.assertGreaterEqual(stats.snapshot()["cost_usd"], 0.0)
+            self.assertEqual(stats.snapshot()["cost_usd"], 0.0003)
+
+            stats2 = providers.UsageStats()
+            stats2.add({"prompt_tokens": 100, "completion_tokens": 0,
+                        "cache_creation_input_tokens": 50,
+                        "cache_creation": {"ephemeral_1h_input_tokens": 200}}, "claude")
+            self.assertGreaterEqual(stats2.snapshot()["cost_usd"], 0.0)
+            # uncached=50*3=150, short_writes=0, long_writes=200*6=1200 -> 1350/1e6 = 0.00135
+            self.assertEqual(stats2.snapshot()["cost_usd"], 0.00135)
+
+    def test_read_stream_plain_finishes_output_on_error(self):
+        def broken_stream():
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n'
+            raise ConnectionError("dropped")
+
+        buf = io.StringIO()
+        with (patch.object(STATE, "JSON_MODE", False), patch.object(STATE, "TUI", None),
+              redirect_stdout(buf)):
+            with self.assertRaises(ConnectionError):
+                providers._read_stream_plain(broken_stream(), [], [], {})
+        self.assertEqual(buf.getvalue(), "partial\n")
 
 
 class McpTransportTests(unittest.TestCase):

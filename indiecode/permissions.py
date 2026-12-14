@@ -222,8 +222,8 @@ def _rule_matches(rule: str, name: str, args: dict) -> bool:
         except OSError:
             absolute = raw
         try:
-            relative = str(Path(absolute).relative_to(STATE.CWD))
-        except ValueError:
+            relative = str(Path(absolute).relative_to(STATE.CWD.resolve()))
+        except (OSError, ValueError):
             relative = absolute
         targets = [raw, absolute, relative]
     else:
@@ -477,21 +477,29 @@ def is_trusted(cwd: Path) -> bool:
 
 
 def set_trusted(cwd: Path, trusted: bool, ttl_days: float | None = None):
+    hashes = None
     if trusted:
         profile = policy.require_valid(getattr(STATE, "POLICY_CWD", None) or cwd)
         if profile.block_extensions:
             raise PermissionError(f"workspace profile {profile.name} blocks extensions")
         now = datetime.now(timezone.utc)
         expires = (now + timedelta(days=ttl_days)).isoformat() if ttl_days is not None else None
+        hashes = project_resource_hashes(cwd)
         STATE.TRUST_STORE[str(cwd)] = {
             "trusted": True,
             "granted_at": now.isoformat(),
             "expires_at": expires,
-            "hashes": project_resource_hashes(cwd),
+            "hashes": hashes,
         }
     else:
         STATE.TRUST_STORE.pop(str(cwd), None)
     write_private_json(STATE.TRUST_FILE, STATE.TRUST_STORE)
+    try:
+        same_cwd = Path(cwd).resolve() == STATE.CWD.resolve()
+    except OSError:
+        same_cwd = Path(cwd) == STATE.CWD
+    if same_cwd:
+        STATE.SESSION_CONFIG_HASH = hashes.get(".indiecode/config.json") if trusted else None
 
 
 def prune_trust_store() -> list[str]:

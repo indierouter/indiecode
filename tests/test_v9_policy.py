@@ -195,6 +195,119 @@ class PolicyTests(unittest.TestCase):
         log.write_bytes(original[:-1])
         self.assertEqual(permissions.check_permission("bash", {"command": "touch other"})[0], "deny")
 
+    def test_select_inherits_monotonic_restrictions_from_ancestors(self):
+        child = self.workspace / "sub"
+        child.mkdir()
+        parent_ext = self.workspace / "parent_ext.py"
+        parent_ext.write_text("def register(r):\n    pass\n")
+        self.write({"profiles": {
+            "parent": {
+                "workspace": str(self.workspace),
+                "require_grants": True,
+                "audit": True,
+                "require_signed_extensions": True,
+                "deny": ["Bash(rm*)", "Write(.env)"],
+                "redact_env": ["ORG_SECRET", "SHARED_SECRET"],
+                "extension_digests": {parent_ext.name: "0" * 64},
+            },
+            "child": {
+                "workspace": str(child),
+                "environment": "staging",
+                "audit": False,
+                "deny": ["Write(.env)", "Read(private/*)"],
+                "redact_env": ["SHARED_SECRET", "APP_SECRET"],
+            },
+        }})
+        selected = policy.active_profile(child)
+        self.assertEqual(selected.name, "child")
+        self.assertTrue(selected.require_grants)
+        self.assertTrue(selected.audit_enabled)
+        self.assertTrue(selected.require_signed_extensions)
+        self.assertEqual(selected.deny, ("Bash(rm*)", "Write(.env)", "Read(private/*)"))
+        self.assertEqual(selected.redact_env, ("ORG_SECRET", "SHARED_SECRET", "APP_SECRET"))
+        self.assertIsNotNone(selected.extension_digests)
+        self.assertIn(str(parent_ext.resolve()), selected.extension_digests)
+
+        # Parent read_only also forces child read_only and block_extensions
+        self.write({"profiles": {
+            "parent": {"workspace": str(self.workspace), "read_only": True},
+            "child": {"workspace": str(child), "environment": "staging", "read_only": False},
+        }})
+        selected_ro = policy.active_profile(child)
+        self.assertTrue(selected_ro.read_only)
+        self.assertTrue(selected_ro.block_extensions)
+
+    @unittest.skipUnless(os.name == "posix", "operator policy writes")
+    def test_policy_digest_normalizes_dotdot_and_rejects_symlinks(self):
+        indie = self.workspace / ".indiecode"
+        indie.mkdir()
+        hooks = indie / "hooks.json"
+        hooks.write_text('{"on_turn_end": []}\n')
+        self.config(environment="staging", require_signed_extensions=True)
+        self.cli("policy", "init-signing-key")
+
+        # .. traversal without symlinks normalizes cleanly and verifies in verify_extension()
+        result, = self.cli("policy", "digest", ".indiecode/../.indiecode/hooks.json", "--sign")
+        self.assertEqual(result["path"], str(hooks.resolve()))
+        manifest = {".indiecode/hooks.json": {"sha256": result["sha256"], "hmac_sha256": result["hmac_sha256"]}}
+        self.config(environment="staging", require_signed_extensions=True, extension_digests=manifest)
+        policy.verify_extension(hooks, hooks.read_bytes())
+
+        # Symlink file, symlink parent dir, and symlink dir + .. are rejected
+        link_file = self.workspace / "hooks_link.json"
+        link_file.symlink_to(hooks)
+        self.cli("policy", "digest", link_file.name, "--sign", expected=3)
+
+        outside = self.root / "outside" / "sub"
+        outside.mkdir(parents=True)
+        (self.root / "outside" / "hooks.json").write_text("{}\n")
+        link_dir = self.workspace / "link_dir"
+        link_dir.symlink_to(outside)
+        self.cli("policy", "digest", "link_dir/../hooks.json", "--sign", expected=3)
+        link_indie = self.workspace / "link_indie"
+        link_indie.symlink_to(indie)
+        self.cli("policy", "digest", "link_indie/hooks.json", "--sign", expected=3)
+
+    def test_serve_starts_under_production_and_read_only_policy(self):
+        from indiecode import core
+        called = []
+        with patch("indiecode.server.serve", side_effect=lambda **kw: called.append(kw)), \
+                patch.multiple(STATE, MODE="edit", PERMISSIONS={}, NO_EXTENSIONS=False,
+                               CONFIG_ERRORS=[], CHECKPOINTS_ENABLED=True):
+            # Production environment allows ic --serve without tripping args.plan validation
+            with patch.dict(os.environ, {"INDIECODE_ENVIRONMENT": "production"}):
+                core._main(["--serve", "--port", "9091"])
+                self.assertEqual(len(called), 1)
+                self.assertEqual(called[-1]["port"], 9091)
+                self.assertTrue(STATE.NO_EXTENSIONS)
+                self.assertEqual(STATE.MODE, "plan")
+                # Explicit --plan on --serve is still rejected
+                with self.assertRaises(SystemExit) as cm:
+                    core._main(["--serve", "--plan"])
+                self.assertEqual(cm.exception.code, 2)
+
+            # Read-only staging profile also allows ic --serve
+            self.config(environment="staging", read_only=True)
+            core._main(["--serve", "--port", "9092"])
+            self.assertEqual(len(called), 2)
+            self.assertEqual(called[-1]["port"], 9092)
+
+    def test_trust_commands_handle_policy_denial_without_crashing(self):
+        from indiecode import commands
+        class DummySession:
+            messages = []
+        for env_name, setup in (
+            ("production", lambda: None),
+            ("staging", lambda: self.config(environment="staging", read_only=True)),
+        ):
+            setup()
+            with patch.dict(os.environ, {"INDIECODE_ENVIRONMENT": env_name}):
+                for cmd in ("/trust", "/trust ttl 7"):
+                    said = []
+                    res = commands.handle_command(cmd, DummySession(), say=said.append)
+                    self.assertIsNone(res)
+                    self.assertTrue(said and said[-1].startswith("ERROR:"), (env_name, cmd, said))
+
 
 if __name__ == "__main__":
     unittest.main()

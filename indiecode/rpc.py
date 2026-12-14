@@ -1,6 +1,7 @@
 """One long-lived, single-turn-at-a-time JSONL connection over stdio."""
 import json
 import queue
+import select
 import sys
 import threading
 
@@ -8,6 +9,23 @@ from . import core, sessions
 from .state import STATE, _redact
 
 MAX_LINE = 1024 * 1024
+
+
+def _stdout_closed() -> bool:
+    """Return True when stdout is a broken pipe/socket whose reader disconnected."""
+    if not hasattr(select, "poll"):
+        return False
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    try:
+        poller = select.poll()
+        poller.register(fd, 0)
+        events = poller.poll(0)
+        return bool(events and (events[0][1] & (select.POLLERR | select.POLLHUP | select.POLLNVAL)))
+    except (OSError, ValueError):
+        return False
 
 
 class Connection:
@@ -21,7 +39,10 @@ class Connection:
 
     def send(self, request_id, **fields):
         with self.lock:
-            print(json.dumps({"id": request_id, **fields}), flush=True)
+            try:
+                print(json.dumps({"id": request_id, **fields}), flush=True)
+            except (BrokenPipeError, OSError):
+                self.abort.set()
 
     def event(self, payload):
         with self.lock:
@@ -29,16 +50,19 @@ class Connection:
 
     def turn(self, request_id, prompt):
         try:
-            # Transport input is literal, including @file and slash commands.
-            user = {"role": "user", "content": prompt}
-            self.session.messages.append(user)
-            self.session.append({"type": "message", "message": user})
-            result = core.run_turn(self.session.messages, self.session,
-                                   steering_q=self.steering, abort_evt=self.abort)
-            if self.session.blocked:
-                terminal = dict(type="error", reason="blocked", error=_redact(result))
+            if self.abort.is_set():
+                terminal = dict(type="aborted")
             else:
-                terminal = dict(type="done", result=_redact(result))
+                # Transport input is literal, including @file and slash commands.
+                user = {"role": "user", "content": prompt}
+                self.session.messages.append(user)
+                self.session.append({"type": "message", "message": user})
+                result = core.run_turn(self.session.messages, self.session,
+                                       steering_q=self.steering, abort_evt=self.abort)
+                if self.session.blocked:
+                    terminal = dict(type="error", reason="blocked", error=_redact(result))
+                else:
+                    terminal = dict(type="done", result=_redact(result))
         except KeyboardInterrupt:
             terminal = dict(type="aborted")
         except Exception as exc:
@@ -47,6 +71,8 @@ class Connection:
                 reason = "max_rounds"
             elif isinstance(exc, core.operations.VerificationError):
                 reason = "verification_failed"
+            elif isinstance(exc, core.workflows.BudgetError):
+                reason = "budget"
             elif isinstance(exc, PermissionError):
                 reason = "denied"
             terminal = dict(type="error", reason=reason, error=_redact(exc))
@@ -78,9 +104,14 @@ class Connection:
                 self.active = request_id
                 self.abort = threading.Event()
                 self.steering = queue.Queue(maxsize=16)
-                self.thread = threading.Thread(target=self.turn, args=(request_id, text))
+                thread = threading.Thread(target=self.turn, args=(request_id, text))
+                try:
+                    thread.start()
+                except Exception:
+                    self.active = None
+                    raise
+                self.thread = thread
                 self.send(request_id, type="started")
-                self.thread.start()
             elif method in ("steer", "abort"):
                 if self.active is None:
                     return reject("idle", "no active prompt")
@@ -107,6 +138,7 @@ class Connection:
 
     def serve(self, stream):
         self.send(None, type="ready", protocol=1, session_id=sessions._session_stem(self.session))
+        closed_cleanly = False
         while line := stream.readline(MAX_LINE + 1):
             if len(line) > MAX_LINE:
                 while line and not line.endswith(b"\n"):
@@ -119,13 +151,19 @@ class Connection:
                 self.send(None, type="error", reason="invalid_json", error="expected a UTF-8 JSON object")
                 continue
             if self.dispatch(obj):
+                closed_cleanly = True
                 break
         if self.thread:
-            self.thread.join()
+            while self.thread.is_alive():
+                if not closed_cleanly and _stdout_closed():
+                    self.abort.set()
+                self.thread.join(timeout=0.05)
 
 
 def serve_stdio(session):
     conn = Connection(session)
+    previous_json_mode = STATE.JSON_MODE
+    STATE.JSON_MODE = True
     STATE.RPC_SINK = conn.event
     try:
         conn.serve(sys.stdin.buffer)
@@ -134,4 +172,5 @@ def serve_stdio(session):
         if conn.thread:
             conn.thread.join()
         STATE.RPC_SINK = None
+        STATE.JSON_MODE = previous_json_mode
         session.close()

@@ -998,7 +998,7 @@ class TuiController:
             timeout = max(0.125, timeout)
         return read_key(timeout)
 
-    def _open_panel(self, kind, query=""):
+    def _open_panel(self, kind, query="", *, force=False):
         if kind == "palette":
             title = "Command palette"
             rows = [(command, details[0], command) for command, details in sorted(_commands.COMMAND_SPECS.items())]
@@ -1006,7 +1006,7 @@ class TuiController:
                      sorted(_commands.discover_custom_commands().items())]
         elif kind == "files":
             title = "Workspace files"
-            rows = [(path, size, path) for path, size in _commands._cached_repo_files(query.startswith("."))
+            rows = [(path, size, path) for path, size in _commands._cached_repo_files(query.startswith("."), force=force)
                     if _commands._file_reference(path) is not None]
         elif kind == "history":
             title = "Prompt history"
@@ -1022,6 +1022,8 @@ class TuiController:
                     for path in reversed(paths)]
         else:
             title = "Workspace status" if kind == "status" else "Context and usage"
+            if kind == "status" and force:
+                self._branch_cache = (0.0, "")
             report = _commands.status_report(self.session) if kind == "status" else _commands.context_report(self.session)
             if kind == "status" and (branch := self._git_branch_badge()):
                 report.insert(1, branch)
@@ -1043,7 +1045,7 @@ class TuiController:
         elif key[0] == "wheel":
             panel.move(-3 if key[1] == "up" else 3)
         elif key == ("ctrl", "r") and panel.kind in ("files", "sessions", "status", "context"):
-            self._open_panel(panel.kind, panel.query)
+            self._open_panel(panel.kind, panel.query, force=True)
         elif key == ("enter",):
             value = panel.selected()
             if panel.kind in ("context", "status"):

@@ -41,6 +41,9 @@ def fake_server(mode):
 
     initialize = receive()
     assert initialize["method"] == "initialize" and initialize["params"]["rootUri"] == Path.cwd().as_uri()
+    td_caps = initialize["params"]["capabilities"]["textDocument"]
+    assert td_caps.get("publishDiagnostics") == {}
+    assert td_caps.get("diagnostic") == {}
     if mode == "oversized":
         outgoing.write(b"Content-Length: 99999999\r\n\r\n")
         outgoing.flush()
@@ -64,6 +67,13 @@ def fake_server(mode):
     if mode == "blocked-write":
         time.sleep(10)
         return
+    if mode == "chatty":
+        initialized = receive()
+        assert initialized["method"] == "initialized"
+        # Flood stdout with 40 notifications (> 64 KiB pipe buffer and > old queue size 8)
+        # BEFORE reading the large didOpen so any bidirectional pipe deadlock triggers.
+        for idx in range(40):
+            send(method="window/logMessage", params={"type": 3, "message": f"log-{idx}-" + ("z" * 4096)})
     while True:
         message = receive()
         method = message.get("method")
@@ -74,14 +84,24 @@ def fake_server(mode):
             assert params["textDocument"]["languageId"] == "python"
             assert "é😀" in params["textDocument"]["text"]
             send(id="config", method="workspace/configuration", params={"items": [{}, {}]})
+            send(id="reg", method="client/registerCapability", params={"registrations": []})
             send(id="edit", method="workspace/applyEdit", params={"edit": {}})
-            if mode != "pull":
+            if mode == "uri-variant":
+                # Use localhost netloc, redundant /./ segment, and lowercase percent encoding.
+                variant = uri.replace("file:///", "file://localhost/./", 1).replace("%20", "%20").lower()
+                # Preserve filesystem case on case-sensitive Linux while varying encoding/netloc/path.
+                variant = uri.replace("file:///", "file://localhost/./", 1).replace("%C3%A9", "%c3%a9")
+                send(method="textDocument/publishDiagnostics", params={"uri": variant, "version": 1,
+                                                                       "diagnostics": [{"message": "canonical"}]})
+            elif mode != "pull":
                 send(method="textDocument/publishDiagnostics", params={"uri": uri, "version": 2,
                                                                        "diagnostics": [{"message": "stale"}]})
                 send(method="textDocument/publishDiagnostics", params={"uri": uri, "version": 1,
                                                                        "diagnostics": [{"message": "é😀"}]})
         elif message.get("id") == "config":
             assert message["result"] == [None, None]
+        elif message.get("id") == "reg":
+            assert "error" not in message and message["result"] is None
         elif message.get("id") == "edit":
             assert message["result"]["applied"] is False
         elif method == "textDocument/diagnostic":
@@ -143,12 +163,59 @@ class LSPTests(unittest.TestCase):
         self.assertEqual(self.source.read_text(encoding="utf-8"), "é😀abc\n")
         events = json.loads((self.root / "events.json").read_text())
         self.assertIn("config", events)
+        self.assertIn("reg", events)
         self.assertIn("edit", events)
         self.assertEqual(events[-3:], ["textDocument/didClose", "shutdown", "exit"])
 
     def test_push_and_pull_diagnostics(self):
         self.assertEqual(self.fake("normal", "diagnostics")["result"]["items"], [{"message": "é😀"}])
         self.assertEqual(self.fake("pull", "diagnostics")["result"]["items"], [{"message": "pulled"}])
+
+    def test_canonical_file_uri_matching(self):
+        utf_file = self.root / "café space.py"
+        utf_file.write_text("é😀abc\n", encoding="utf-8")
+        result = lsp.query(self.root, [sys.executable, str(TEST), "--fake-lsp", "uri-variant"],
+                           "diagnostics", utf_file)
+        self.assertEqual(result["result"]["items"], [{"message": "canonical"}])
+        self.assertEqual(
+            lsp._canonical_uri(utf_file.as_uri()),
+            lsp._canonical_uri(utf_file.as_uri().replace("file:///", "file://localhost/./", 1).replace("%C3%A9", "%c3%a9")),
+        )
+        self.assertEqual(lsp._canonical_uri("untitled:1"), "untitled:1")
+        self.assertIsNone(lsp._canonical_uri(None))
+
+    def test_no_bidirectional_pipe_deadlock_with_chatty_server(self):
+        self.source.write_text("é😀\n" + ("x" * 300000), encoding="utf-8")
+        start = time.monotonic()
+        result = self.fake("chatty", "symbols", timeout=5)
+        self.assertEqual(result["result"], [{"name": "é😀"}])
+        self.assertLess(time.monotonic() - start, 4)
+
+    def test_close_skips_killpg_after_clean_exit_and_ignores_killpg_errors(self):
+        if os.name == "posix":
+            with patch("indiecode.lsp.os.killpg", side_effect=AssertionError("killpg called after clean exit")):
+                self.assertEqual(self.fake("normal", "symbols")["result"], [{"name": "é😀"}])
+            # When killpg fails with PermissionError on a stalled server, close() must not mask
+            # the LSPError and must still close stdin/stdout pipes.
+            real_killpg = os.killpg
+            closed_clients = []
+            real_close = lsp._Client.close
+
+            def record_close(client):
+                closed_clients.append(client)
+                return real_close(client)
+
+            def perm_err(pid, sig):
+                real_killpg(pid, sig)
+                raise PermissionError("simulated")
+
+            with patch("indiecode.lsp.os.killpg", side_effect=perm_err), \
+                 patch.object(lsp._Client, "close", record_close):
+                with self.assertRaisesRegex(lsp.LSPError, "timed out"):
+                    self.fake("stall", "symbols", timeout=0.3)
+            self.assertEqual(len(closed_clients), 1)
+            self.assertTrue(closed_clients[0].process.stdin.closed)
+            self.assertTrue(closed_clients[0].process.stdout.closed)
 
     def test_rejects_invalid_documents_and_positions_before_starting(self):
         with self.assertRaisesRegex(ValueError, "outside the document"):

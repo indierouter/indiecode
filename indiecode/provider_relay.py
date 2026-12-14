@@ -6,6 +6,7 @@ import socket
 import socketserver
 import tempfile
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -39,7 +40,23 @@ class _Handler(BaseHTTPRequestHandler):
     def address_string(self):
         return "worker"
 
+    def setup(self):
+        super().setup()
+        relay = self.server.relay
+        self.connection.settimeout(relay.timeout)
+        with relay._lock:
+            relay.client = self.connection
+
+    def finish(self):
+        relay = self.server.relay
+        with relay._lock:
+            if relay.client is self.connection:
+                relay.client = None
+        super().finish()
+
     def do_GET(self):
+        if self.server.relay.closed.is_set():
+            return
         path, _, query = self.path.partition("?")
         if path != "/v1/models":
             self.send_error(404)
@@ -55,6 +72,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         relay = self.server.relay
+        if relay.closed.is_set():
+            return
         route = "/messages" if relay.native else "/chat/completions"
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -69,8 +88,12 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
             if not isinstance(body, dict) or body.get("model") != relay.model:
                 raise ValueError
-        except (ValueError, RecursionError):
-            self.send_error(400, "invalid model request")
+        except (ValueError, RecursionError, OSError):
+            if not relay.closed.is_set():
+                try:
+                    self.send_error(400, "invalid model request")
+                except OSError:
+                    pass
             return
         self._forward(route, json.dumps(body).encode())
 
@@ -79,11 +102,19 @@ class _Handler(BaseHTTPRequestHandler):
         url = relay.url
         cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
         upstream = cls(url.hostname, url.port, timeout=relay.timeout)
+        response = None
         sent = False
         try:
+            with relay._lock:
+                if relay.closed.is_set():
+                    return
+                relay.upstream = upstream
+                relay.upstream_sock = None
             # Never copy a request target, credentials or arbitrary headers from the worker.
             upstream.request(self.command, url.path.rstrip("/") + route, body=body, headers=relay.headers)
-            relay.upstream = upstream.sock
+            with relay._lock:
+                if relay.upstream is upstream:
+                    relay.upstream_sock = upstream.sock
             if relay.closed.is_set():
                 return
             response = upstream.getresponse()
@@ -93,6 +124,12 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(response.status)
             self.send_header("Content-Type", "application/json" if route == "/models" else
                              response.getheader("Content-Type", "application/json"))
+            for header in ("Retry-After", "x-should-retry"):
+                value = response.getheader(header)
+                if value is not None:
+                    cleaned = value.strip()
+                    if cleaned and len(cleaned) <= 128 and "\r" not in cleaned and "\n" not in cleaned:
+                        self.send_header(header, cleaned)
             self.end_headers()
             sent = True
             while not relay.closed.is_set():
@@ -101,11 +138,28 @@ class _Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(data)
         except (OSError, http.client.HTTPException, ValueError):
-            if not sent:
-                self.send_error(502, "provider connection failed")
+            if not sent and not relay.closed.is_set():
+                try:
+                    self.send_error(502, "provider connection failed")
+                except OSError:
+                    pass
+        except AttributeError:
+            if not relay.closed.is_set():
+                raise
         finally:
-            relay.upstream = None
-            upstream.close()
+            with relay._lock:
+                if relay.upstream is upstream:
+                    relay.upstream = None
+                    relay.upstream_sock = None
+            if response is not None:
+                try:
+                    response.close()
+                except OSError:
+                    pass
+            try:
+                upstream.close()
+            except OSError:
+                pass
 
 
 class ProviderRelay:
@@ -122,7 +176,12 @@ class ProviderRelay:
         self.headers = anthropic_headers(key) if self.native else {"Authorization": f"Bearer {key}"}
         self.headers["Content-Type"] = "application/json"
         self.timeout = timeout
+        self._lock = threading.Lock()
+        self._cleanup_lock = threading.Lock()
+        self._cleaned_up = False
         self.upstream = None
+        self.upstream_sock = None
+        self.client = None
         self.closed = threading.Event()
         self.directory = tempfile.TemporaryDirectory(prefix="ic-model-", dir="/tmp")
         self.path = Path(self.directory.name) / "model.sock"
@@ -146,17 +205,59 @@ class ProviderRelay:
 
     def _serve(self):
         # Serve serially. The worker cannot create unbounded host threads.
-        while not self.closed.is_set():
-            self.server.handle_request()
+        try:
+            while not self.closed.is_set():
+                self.server.handle_request()
+        finally:
+            self._cleanup_resources()
 
-    def close(self):
-        self.closed.set()
-        sock = self.upstream
-        if sock is not None:
+    def _cleanup_resources(self):
+        with self._cleanup_lock:
+            if self._cleaned_up:
+                return
+            self._cleaned_up = True
+        try:
+            self.server.server_close()
+        finally:
+            self.directory.cleanup()
+
+    def _abort_active(self):
+        with self._lock:
+            conn = self.upstream
+            sock = self.upstream_sock
+            client = self.client
+        if conn is not None:
+            conn_sock = getattr(conn, "sock", None)
+            for active_sock in {s for s in (conn_sock, sock) if s is not None}:
+                try:
+                    active_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        elif sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        self.thread.join(timeout=0.5)
-        self.server.server_close()
-        self.directory.cleanup()
+        if client is not None:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def close(self):
+        self.closed.set()
+        deadline = time.monotonic() + 2.0
+        while self.thread.is_alive() and time.monotonic() < deadline:
+            self._abort_active()
+            self.thread.join(timeout=0.1)
+        if not self.thread.is_alive():
+            self._cleanup_resources()
+        else:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass

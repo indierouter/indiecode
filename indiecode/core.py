@@ -1246,15 +1246,18 @@ def _execute_one_tool_result(name: str, args_json: str, abort_evt=None,
     """Structured execution result; the legacy string wrapper follows it."""
     capabilities = capabilities or current_capabilities()
     started = time.monotonic()
+    in_codemode = bool(_tool_context().get("in_codemode", False))
     token = _TOOL_CONTEXT.set({"abort_evt": abort_evt, "event_queue": event_queue,
                                "tool_call_id": tool_call_id,
                                "capabilities": capabilities, "runtime": runtime,
                                "allowed_tools": allowed_tools,
                                "session_stem": session_stem,
+                               "in_codemode": in_codemode,
                                "plain_output": event_queue is None and not STATE.JSON_MODE and STATE.TUI is None})
     meta = {"tool": name, "tool_call_id": tool_call_id}
     def fail(text):
-        return ToolResult.failure(text, **meta,
+        filtered = workflows.filter_output(str(text))
+        return ToolResult.failure(filtered, **meta,
                                   duration_s=round(time.monotonic() - started, 3))
     try:
         try:
@@ -1299,6 +1302,11 @@ def _execute_one_tool_result(name: str, args_json: str, abort_evt=None,
             return fail(f"ERROR: bad arguments: {e}")
         except Exception as e:
             return fail(f"ERROR: {type(e).__name__}: {e}")
+        result.text = workflows.filter_output(result.text)
+        if not result.ok:
+            result.error = workflows.filter_output(result.error) if result.error is not None else result.text
+        elif result.error is not None:
+            result.error = workflows.filter_output(result.error)
         for hook in capabilities.plugins.hooks_post:
             try:
                 replacement = hook(name, args, result.text)
@@ -1306,10 +1314,10 @@ def _execute_one_tool_result(name: str, args_json: str, abort_evt=None,
                 replacement = None
             if isinstance(replacement, str) and replacement:
                 # A hook annotation cannot turn a failed command into a success.
-                result.text = replacement
-                if not result.ok or replacement.startswith("ERROR:"):
+                result.text = workflows.filter_output(replacement)
+                if not result.ok or result.text.startswith("ERROR:"):
                     result.ok = False
-                    result.error = replacement
+                    result.error = result.text
         result.metadata["duration_s"] = round(time.monotonic() - started, 3)
         return result
     finally:
@@ -1965,7 +1973,18 @@ def _main(argv):
         _failure(_permissions.configuration_error(), 2, "configuration")
     if args.cwd:
         operations.set_cwd(args.cwd)
-    workflows.apply_profile(args, parser)
+    if args.serve:
+        if (command or args.prompt or args.stdin or args.prompt_file or args.verify
+                or args.resume or args.plan or args.yolo or args.trust or args.worker):
+            parser.error("set the prompt, session and mode on individual server runs")
+        from . import policy as _policy
+        profile = _policy.require_valid()
+        if profile.block_extensions:
+            STATE.NO_EXTENSIONS = True
+        if profile.read_only:
+            STATE.PERMISSIONS["mode"] = STATE.MODE = "plan"
+    else:
+        workflows.apply_profile(args, parser)
     if args.trust and not STATE.NO_EXTENSIONS:
         STATE.SESSION_CONFIG_HASH = _permissions.project_resource_hashes(STATE.CWD).get(".indiecode/config.json")
     if args.max_rounds:
@@ -1984,9 +2003,6 @@ def _main(argv):
     if args.codemode:
         STATE.CODEMODE = args.codemode
     if args.serve:
-        if (command or args.prompt or args.stdin or args.prompt_file or args.verify
-                or args.resume or args.plan or args.yolo or args.trust or args.worker):
-            parser.error("set the prompt, session and mode on individual server runs")
         if args.no_checkpoint:
             STATE.CHECKPOINTS_ENABLED = False
         from .server import serve

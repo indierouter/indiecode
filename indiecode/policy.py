@@ -35,7 +35,7 @@ _SECRET_ASSIGNMENT = re.compile(
     r'''(?ix)(\b(?:[a-z0-9]+_)*(?:api[_-]?key|access[_-]?token|session[_-]?token|
                client[_-]?secret|password|passwd|secret[_-]?key|secret[_-]?access[_-]?key|
                private[_-]?key|authorization|token)\b["']?\s*(?:=|:)\s*)
-              ("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s,;}\]]+)'''
+              (\[redacted\]|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s,;}\]]+)'''
 )
 
 
@@ -229,10 +229,26 @@ def _select(document, workspace, environment):
         return Profile("production" if production else "default", workspace, environment,
                        read_only=production, block_extensions=production,
                        audit_enabled=_bool(document, "audit"))
-    selected = max(profiles, key=lambda item: (len(item.workspace.parts), bool(item.environment)))
-    return replace(selected, environment=environment,
-                   read_only=production or any(profile.read_only for profile in profiles),
-                   block_extensions=production or any(profile.block_extensions for profile in profiles))
+    ordered = sorted(profiles, key=lambda item: (len(item.workspace.parts), bool(item.environment)))
+    selected = ordered[-1]
+    read_only = production or any(profile.read_only for profile in ordered)
+    digests = None
+    for profile in ordered:
+        if profile.extension_digests is not None:
+            digests = {} if digests is None else digests
+            digests.update(profile.extension_digests)
+    return replace(
+        selected,
+        environment=environment,
+        read_only=read_only,
+        require_grants=any(profile.require_grants for profile in ordered),
+        block_extensions=production or read_only or any(profile.block_extensions for profile in ordered),
+        audit_enabled=any(profile.audit_enabled for profile in ordered),
+        deny=tuple(dict.fromkeys(rule for profile in ordered for rule in profile.deny)),
+        redact_env=tuple(dict.fromkeys(var for profile in ordered for var in profile.redact_env)),
+        extension_digests=digests,
+        require_signed_extensions=any(profile.require_signed_extensions for profile in ordered),
+    )
 
 
 def active_profile(cwd=None):
@@ -506,7 +522,11 @@ def cli(argv):
         report = _verify_audit(args.expect_head)
     elif args.command == "digest":
         root = Path(args.cwd or STATE.CWD).resolve()
-        path = (root / args.file.expanduser()).absolute()
+        raw_path = (root / args.file.expanduser()).absolute()
+        normalized = Path(os.path.normpath(str(raw_path)))
+        if normalized.resolve() != normalized or raw_path.resolve(strict=True) != normalized:
+            raise PolicyError("extension paths must resolve without aliases or symlinks")
+        path = normalized
         stream, _ = _open_regular(path)
         digest = hashlib.sha256()
         with stream:

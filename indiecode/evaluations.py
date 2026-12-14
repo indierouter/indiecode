@@ -3,8 +3,8 @@ import argparse
 import json
 import time
 
-from . import models, providers
-from .state import STATE, _redact
+from . import models, providers, workflows
+from .state import STATE, _redact, sanitize_display_text
 
 # Ask for exact values that can be scored without running model-supplied code.
 CASES = {
@@ -57,12 +57,21 @@ def trial(runtime, case):
         if not calls or len(calls) != 1 or calls[0]["function"]["name"] != "inspect":
             raise ValueError("expected one inspect tool call")
         call = calls[0]
+        raw_args = call["function"].get("arguments")
+        try:
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else None
+        except ValueError:
+            parsed_args = None
+        if not isinstance(parsed_args, dict) or parsed_args:
+            raise ValueError("expected inspect tool call with empty object arguments")
         messages.extend([{"role": "assistant", "content": None, "tool_calls": calls},
                          {"role": "tool", "tool_call_id": call["id"], "content": fixture}])
-        answer, extra, _ = providers.chat(messages, stream=False, retries=1, runtime=runtime)
+        answer, extra, _ = providers.chat(messages, [INSPECT], stream=False, retries=1, runtime=runtime)
         ok = not extra and "".join(answer.strip(" \n`").split()) in answers
         if not ok:
             detail = "unexpected answer"
+    except workflows.BudgetError:
+        raise
     except Exception as exc:
         ok, detail = False, _redact(exc)[:300]
     stats = runtime.usage.snapshot()
@@ -77,25 +86,36 @@ def cli(argv):
     parser.add_argument("--max-tokens", type=int)
     models.options(parser)
     args = parser.parse_args(argv)
+    STATE.JSON_MODE = args.json
     cases = [case for suite in CASES if args.suite in ("regression", suite) for case in CASES[suite]]
     if args.list:
         print(json.dumps([c[0] for c in cases]) if args.json else "\n".join(c[0] for c in cases))
         return 0
     if args.max_tokens is not None and args.max_tokens < 1:
         parser.error("token budget must be positive")
+    STATE.BUDGET_FAILURE = ""
     STATE.BUDGET = args.max_tokens, None
     models.configure(args)
-    results = [trial(providers.RuntimeState.from_ref(args.model), case) for case in cases]
+    previous_sink = STATE.RPC_SINK
+    if STATE.JSON_MODE and previous_sink is None:
+        STATE.RPC_SINK = lambda _event: None
+    try:
+        results = [trial(providers.RuntimeState.from_ref(args.model), case) for case in cases]
+    finally:
+        STATE.RPC_SINK = previous_sink
     passed = sum(r["ok"] for r in results)
     tokens = sum(r["tokens"] for r in results)
+    costs = [r["cost_usd"] for r in results if r["cost_usd"] is not None]
     report = {"suite": args.suite, "model": providers._resolve_model_target(args.model)[1],
               "passed": passed, "total": len(results), "completion_rate": passed / len(results),
               "seconds": round(sum(r["seconds"] for r in results), 4),
-              "tokens_per_success": round(tokens / passed, 2) if passed else None, "results": results}
+              "tokens_per_success": round(tokens / passed, 2) if (passed and tokens > 0) else None,
+              "cost_usd": round(sum(costs), 6) if costs else None, "results": results}
     if args.json:
         print(json.dumps(report))
     else:
         for result in results:
-            print("PASS" if result["ok"] else "FAIL", result["case"], result["detail"])
+            print("PASS" if result["ok"] else "FAIL", result["case"],
+                  sanitize_display_text(result["detail"], single_line=True))
         print(f"{passed}/{len(results)} passed in {report['seconds']}s, {tokens} reported tokens")
     return int(passed < len(results))

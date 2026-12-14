@@ -55,7 +55,10 @@ def _tool_result(message: dict) -> dict:
     content = message.get("content")
     if isinstance(content, str):
         result["content"] = content
-        if not ToolResult.from_text(content, tool=message.get("name")).ok:
+        tool_name = message.get("name")
+        if (not ToolResult.from_text(content, tool=tool_name).ok
+                or (tool_name in (None, "codemode")
+                    and content.startswith(("Script failed (", "Script failed:")))):
             result["is_error"] = True
     elif content is not None:
         result["content"] = _content_blocks(content)

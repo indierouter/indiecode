@@ -135,6 +135,11 @@ class ServerAccessTests(unittest.TestCase):
         resumed = self.reader.resume("latest", "another read-only task", wait=False)
         self.assertEqual(self.server.registry.get(resumed.id).mode, "plan")
         self.assertEqual(self.server.registry.get(resumed.id).session_id, session_id)
+        reader_sessions = self.server.principal_sandboxes["reader"].sessions
+        (reader_sessions / "missing_header.jsonl").write_text(json.dumps({"type": "message", "cwd": "/work"}) + "\n")
+        (reader_sessions / "missing_cwd.jsonl").write_text(json.dumps({"type": "header"}) + "\n")
+        (reader_sessions / "escape_cwd.jsonl").write_text(json.dumps({"type": "header", "cwd": "/work/../beta"}) + "\n")
+        self.assertEqual([row["id"] for row in self.reader.sessions()], [session_id])
 
     def test_audit_logs_routes_without_credentials_or_content(self):
         self.start()

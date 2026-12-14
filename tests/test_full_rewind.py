@@ -196,6 +196,91 @@ class FullRewindTest(unittest.TestCase):
         self.assertEqual(preserved.read_text(), "currently ignored")
         self.assertEqual(session.messages[-1]["content"], "reply to prompt")
 
+    def test_soft_and_hard_rewind_guard_gitignored_files_without_publish(self):
+        preserved = self.repo / "preserved.txt"
+        preserved.write_text("at checkpoint")
+        ref = sessions.git_checkpoint("ignored-guard", 1, cwd=self.repo)
+        self.assertIsNotNone(ref)
+        (self.repo / ".gitignore").write_text("preserved.txt\n")
+        preserved.write_text("currently ignored")
+        for hard in (False, True):
+            result = sessions.git_rewind(ref, cwd=self.repo, hard=hard)
+            self.assertIn("safety checkpoint did not capture", result)
+            self.assertEqual(preserved.read_text(), "currently ignored")
+
+    def test_full_rewind_interrupt_after_journal_replace_restores_journal_and_fp(self):
+        session = self.open_session()
+        removed = self.repo / "removed.txt"
+        removed.write_text("at checkpoint")
+        self.run_turn(session, "prompt", "reply")
+        removed.unlink()
+        journal = session.path.read_bytes()
+        replace = os.replace
+        interrupted = False
+
+        def interrupt_after_session_replace(source, destination):
+            nonlocal interrupted
+            result = replace(source, destination)
+            if destination == session.path and not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt()
+            return result
+
+        with (patch.object(permissions, "confirm", return_value="yes"),
+              patch.object(sessions.os, "replace", side_effect=interrupt_after_session_replace)):
+            result = commands.cmd_rewind("--full", session)
+        self.assertTrue(interrupted)
+        self.assertIn("Restored the pre-rewind working tree", result)
+        self.assertFalse(removed.exists())
+        self.assertEqual(self.tracked.read_text(), "reply")
+        self.assertEqual(session.path.read_bytes(), journal)
+        self.assertEqual(session.messages[-1]["content"], "reply to prompt")
+        # self._fp must point at the live restored self.path, NOT an unlinked ghost inode
+        session.append({"type": "note", "marker": "live-after-rollback"})
+        self.assertIn(b"live-after-rollback", session.path.read_bytes())
+
+    def test_rewind_at_ckpt_keep_cap_does_not_retire_target_ref(self):
+        stem = "cap-test"
+        created = []
+        for i in range(sessions.CKPT_KEEP):
+            self.tracked.write_text(f"state-{i}")
+            ref = sessions.git_checkpoint(stem, i + 1, cwd=self.repo)
+            self.assertIsNotNone(ref)
+            created.append(ref)
+        oldest = created[0]
+        self.assertEqual(len(sessions.ckpt_refs(stem, cwd=self.repo)), sessions.CKPT_KEEP)
+        self.tracked.write_text("dirty")
+        result = sessions.git_rewind(oldest, cwd=self.repo)
+        self.assertTrue(result.startswith("rewound working tree"), result)
+        self.assertEqual(self.tracked.read_text(), "state-0")
+        surviving = sessions.ckpt_refs(stem, cwd=self.repo)
+        self.assertIn(oldest, surviving)
+        self.assertEqual(len(surviving), sessions.CKPT_KEEP)
+
+    def test_hard_rewind_skips_newly_added_submodule_gitlink(self):
+        ref = sessions.git_checkpoint("submod-test", 1, cwd=self.repo)
+        self.assertIsNotNone(ref)
+        sub_src = self.home / "sub_src"
+        sub_src.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=sub_src, check=True)
+        (sub_src / "sub.txt").write_text("sub")
+        subprocess.run(["git", "add", "sub.txt"], cwd=sub_src, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "sub init"], cwd=sub_src, check=True)
+        subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "-q", "add",
+                        str(sub_src), "submod"], cwd=self.repo, check=True)
+        extra = self.repo / "extra.txt"
+        extra.write_text("delete me")
+        self.tracked.write_text("changed")
+        result = sessions.git_rewind(ref, cwd=self.repo, hard=True)
+        self.assertTrue(result.startswith("rewound working tree"), result)
+        self.assertIn("deleted 2 post-checkpoint file(s)", result)  # .gitmodules + extra.txt
+        self.assertIn("submod", result)
+        self.assertEqual(self.tracked.read_text(), "initial")
+        self.assertFalse(extra.exists())
+        self.assertTrue((self.repo / "submod").is_dir())
+        self.assertEqual((self.repo / "submod" / "sub.txt").read_text(), "sub")
+
 
 if __name__ == "__main__":
     with redirect_stdout(io.StringIO()):

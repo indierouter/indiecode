@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from fake_openai import FakeOpenAI
@@ -185,6 +185,158 @@ class RuntimeTests(unittest.TestCase):
             self.assertFalse(result.ok)
             self.assertIn("timed out", result.text)
             self.assertLess(time.monotonic() - start, 3)
+
+    def test_verify_confirm_includes_redacted_command_and_filters_output(self):
+        from indiecode import operations
+        from indiecode.tools.common import ToolResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            work = root / "work"
+            work.mkdir()
+            pol = home / "policy.json"
+            pol.write_text(json.dumps({"profiles": {"p": {
+                "workspace": str(work), "redact_env": ["VERIFY_SECRET"],
+            }}}))
+            pol.chmod(0o600)
+            seen_prompts = []
+
+            def fake_confirm(prompt, rule=None):
+                seen_prompts.append(prompt)
+                return "no"
+
+            with patch.multiple(h.STATE, HARNESS_HOME=home, CWD=work, MODE="edit", PERMISSIONS={},
+                                JSON_MODE=False, TUI=None, RPC_SINK=None), \
+                 patch.dict(os.environ, {"VERIFY_SECRET": "verify-env-secret"}), \
+                 patch.object(h.permissions, "confirm", side_effect=fake_confirm):
+                with self.assertRaises(PermissionError):
+                    operations.verify("sudo echo password=cmdsecret \x1b[31mverify-env-secret\x1b[0m", 10)
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertIn("sudo echo", seen_prompts[0])
+            for leaked in ("cmdsecret", "verify-env-secret", "\x1b[31m"):
+                self.assertNotIn(leaked, seen_prompts[0])
+
+            fake_res = ToolResult.failure(
+                "failed password=outpass verify-env-secret "
+                "-----BEGIN PRIVATE KEY-----\npemdata\n-----END PRIVATE KEY-----",
+                exit_code=2,
+            )
+            with patch.multiple(h.STATE, HARNESS_HOME=home, CWD=work, MODE="edit", PERMISSIONS={},
+                                JSON_MODE=True, TUI=None, RPC_SINK=None), \
+                 patch.dict(os.environ, {"VERIFY_SECRET": "verify-env-secret"}), \
+                 patch.object(operations, "tool_bash", return_value=fake_res):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    ok = operations.verify("true", 10)
+                self.assertFalse(ok)
+                event = json.loads(out.getvalue())
+                detail = operations.verification_detail.get()
+                for text in (event["output"], detail):
+                    for leaked in ("outpass", "verify-env-secret", "pemdata"):
+                        self.assertNotIn(leaked, text)
+
+            with patch.multiple(h.STATE, HARNESS_HOME=home, CWD=work, MODE="edit", PERMISSIONS={},
+                                JSON_MODE=False, TUI=None), \
+                 patch.dict(os.environ, {"VERIFY_SECRET": "verify-env-secret"}), \
+                 patch.object(operations, "tool_bash", return_value=fake_res):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    operations.verify("true", 10)
+                for leaked in ("outpass", "verify-env-secret", "pemdata"):
+                    self.assertNotIn(leaked, err.getvalue())
+
+    def test_review_prompt_disables_fsmonitor_on_rev_parse(self):
+        from indiecode import operations
+        calls = []
+
+        def fake_run(argv, *args, **kwargs):
+            calls.append(argv)
+            if "rev-parse" in argv:
+                return subprocess.CompletedProcess(argv, 0, "abc123\n", "")
+            fp = kwargs.get("stdout")
+            if fp is not None:
+                fp.write(b"diff --git a/a b/a\n+line\n")
+            return subprocess.CompletedProcess(argv, 0, None, b"")
+
+        with patch.object(operations.subprocess, "run", side_effect=fake_run):
+            prompt = operations.review_prompt(base="HEAD")
+        self.assertIn("+line", prompt)
+        rev_cmd = next(cmd for cmd in calls if "rev-parse" in cmd)
+        self.assertEqual(rev_cmd[:4], ["git", "-c", "core.fsmonitor=false", "rev-parse"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink O_NOFOLLOW")
+    def test_project_verification_rejects_symlinks_and_oversized_config(self):
+        from indiecode import operations
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            (work / ".indiecode").mkdir(parents=True)
+            real = root / "outside.json"
+            real.write_text('{"verify_cmd": "true"}')
+            cfg = work / ".indiecode" / "config.json"
+            cfg.symlink_to(real)
+            with patch.multiple(h.STATE, CWD=work, NO_EXTENSIONS=False, MODE="edit",
+                                PERMISSIONS={}, SESSION_TRUST=True):
+                with self.assertRaises(OSError):
+                    operations.project_verification()
+
+            cfg.unlink()
+            cfg.write_bytes(b" " * (256 * 1024 + 10))
+            with patch.multiple(h.STATE, CWD=work, NO_EXTENSIONS=False, MODE="edit",
+                                PERMISSIONS={}, SESSION_TRUST=True):
+                with self.assertRaisesRegex(ValueError, "limit"):
+                    operations.project_verification()
+
+    def test_local_cli_timeout_sanitization_and_json_redaction(self):
+        from indiecode import operations
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            work = root / "work"
+            work.mkdir()
+            pol = home / "policy.json"
+            pol.write_text(json.dumps({"profiles": {"p": {
+                "workspace": str(work), "redact_env": ["CLI_SECRET"],
+            }}}))
+            pol.chmod(0o600)
+
+            # TimeoutExpired caught cleanly in local_cli
+            out = io.StringIO()
+            with patch.multiple(h.STATE, HARNESS_HOME=home, CWD=work, RPC_SINK=None), \
+                 patch.object(operations, "inspect_host",
+                              side_effect=subprocess.TimeoutExpired(["systemctl"], 10)), \
+                 redirect_stdout(out):
+                code = operations.local_cli(["inspect", "services", "--json"])
+            self.assertEqual(code, 1)
+            err_evt = json.loads(out.getvalue())
+            self.assertEqual(err_evt["type"], "error")
+            self.assertIn("timed out", err_evt["error"])
+
+            # Plain text sanitized and JSON redacted with policy.filter_output
+            fake_doc = {
+                "ok": True,
+                "checks": [{"name": "sample", "status": "ok",
+                            "detail": "password=docsecret \x1b[31mcli-secret-val\x1b[0m\u202e"}],
+            }
+            with patch.multiple(h.STATE, HARNESS_HOME=home, CWD=work, RPC_SINK=None), \
+                 patch.dict(os.environ, {"CLI_SECRET": "cli-secret-val"}), \
+                 patch.object(operations, "doctor", return_value=fake_doc):
+                plain = io.StringIO()
+                with redirect_stdout(plain):
+                    self.assertEqual(operations.local_cli(["doctor"]), 0)
+                for leaked in ("docsecret", "cli-secret-val", "\x1b[31m", "\u202e"):
+                    self.assertNotIn(leaked, plain.getvalue())
+
+                js_out = io.StringIO()
+                with redirect_stdout(js_out):
+                    self.assertEqual(operations.local_cli(["doctor", "--json"]), 0)
+                for leaked in ("docsecret", "cli-secret-val"):
+                    self.assertNotIn(leaked, js_out.getvalue())
+                parsed = json.loads(js_out.getvalue())
+                self.assertTrue(parsed["ok"])
 
 
 if __name__ == "__main__":

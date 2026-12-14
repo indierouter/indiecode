@@ -18,8 +18,9 @@ COPY harness.py server.py sdk.py ic /opt/indiecode/
 RUN chmod +x /opt/indiecode/ic /opt/indiecode/harness.py \
     && ln -sf /opt/indiecode/ic /usr/local/bin/ic
 
-# Create state directory
+# Create state and workspace directories
 RUN mkdir -m 0700 -p /home/indiecode/.indiecode && chown -R indiecode:indiecode /home/indiecode/.indiecode
+RUN mkdir -p /work && chown indiecode:indiecode /work
 
 # The packaged service runs inside a container without the host Docker socket.
 ENV PYTHONDONTWRITEBYTECODE=1 INDIECODE_SERVER_SANDBOX=process

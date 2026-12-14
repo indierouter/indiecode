@@ -6,7 +6,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import operations
+from . import operations, policy
 from .ops_probe import (
     ProbeError,
     bounded_int,
@@ -75,11 +75,13 @@ def _pressure():
     for resource in ("cpu", "memory", "io"):
         try:
             text = _read("/proc/pressure/" + resource)
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError, OSError):
             missing.append(resource)
             continue
         values = {}
         for line in text.splitlines():
+            if not line.strip():
+                continue
             kind, *fields = line.split()
             values[kind] = {
                 name: int(value) if name == "total" else float(value)
@@ -154,16 +156,37 @@ def _listeners(timeout):
     return {"listener_count": len(rows), "listeners": rows[:100]}
 
 
+def _routes(timeout):
+    routes = {}
+    errors = {}
+    statuses = set()
+    for family, flag in (("ipv4", "-4"), ("ipv6", "-6")):
+        try:
+            routes[family] = json_probe(["ip", flag, "-json", "route", "show"], timeout)
+        except ProbeError as exc:
+            errors[family] = str(exc)
+            statuses.add(exc.status)
+    if not routes:
+        status = next(iter(statuses)) if len(statuses) == 1 else "error"
+        detail = "; ".join(f"{family}: {msg}" for family, msg in errors.items())
+        raise ProbeError(detail or "unable to collect routes", status)
+    if errors:
+        routes["unavailable"] = errors
+    return routes
+
+
 def _updates(timeout):
     if shutil.which("apt"):
         stdout, _ = run_probe(["apt", "list", "--upgradable"], timeout)
         records = []
         for line in stdout.splitlines():
-            if "/" in line and len(line.split()) >= 3:
-                package, version, architecture, *_ = line.split()
+            fields = line.split()
+            if len(fields) >= 3 and "/" in fields[0]:
+                package, version, architecture, *_ = fields
                 name, _, channel = package.partition("/")
-                records.append({"name": name, "version": version, "architecture": architecture,
-                                "channel": channel})
+                if name and channel:
+                    records.append({"name": name, "version": version, "architecture": architecture,
+                                    "channel": channel})
         manager = "apt"
     elif (manager := next((tool for tool in ("dnf", "yum") if shutil.which(tool)), None)):
         stdout, code = run_probe([manager, "--cacheonly", "--noplugins", "--quiet", "check-update"],
@@ -171,6 +194,10 @@ def _updates(timeout):
         records = []
         if code == 100:
             for line in stdout.splitlines():
+                if line.strip().lower().startswith("obsoleting packages"):
+                    break
+                if not line or line.startswith((" ", "\t")):
+                    continue
                 fields = line.split()
                 if len(fields) == 3 and "." in fields[0]:
                     name, architecture = fields[0].rsplit(".", 1)
@@ -178,11 +205,13 @@ def _updates(timeout):
                                     "version": fields[1], "channel": fields[2]})
     elif shutil.which("pacman"):
         manager = "pacman"
-        stdout, _ = run_probe([manager, "-Qu"], timeout, allowed=(0, 1))
+        stdout, stderr, code = run_probe([manager, "-Qu"], timeout, allowed=(0, 1), include_stderr=True)
+        if code == 1 and stderr.strip():
+            raise ProbeError(f"{manager} exited with status {code}: {stderr.strip()[:500]}")
         records = []
         for line in stdout.splitlines():
             fields = line.split()
-            if len(fields) == 4 and fields[2] == "->":
+            if len(fields) >= 4 and fields[2] == "->":
                 records.append({"name": fields[0], "installed_version": fields[1],
                                 "version": fields[3]})
     else:
@@ -204,7 +233,7 @@ def _kernel_settings():
     for name, path in known.items():
         try:
             settings[name] = int(_read(path).strip())
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError, OSError):
             settings[name] = None
     return settings
 
@@ -217,16 +246,16 @@ def _mac(timeout):
     else:
         try:
             result["selinux"] = "enforcing" if _read("/sys/fs/selinux/enforce").strip() == "1" else "permissive"
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError, OSError):
             result["selinux"] = "unknown"
     try:
         enabled = _read("/sys/module/apparmor/parameters/enabled").strip() == "Y"
         result["apparmor"] = "enabled" if enabled else "disabled"
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError, OSError):
         result["apparmor"] = "unknown"
     try:
         status = _read("/proc/self/attr/current").strip("\x00\n ")
-    except (ValueError, OSError):
+    except (FileNotFoundError, PermissionError, OSError, ValueError):
         status = None
     result["process_label"] = status
     return result
@@ -248,6 +277,7 @@ def cli(argv):
             command.add_argument("--lines", type=bounded_int(1, 1000), default=100)
     args = parser.parse_args(argv)
     STATE.JSON_MODE = args.json
+    policy.require_valid(getattr(args, "cwd", None))
     if getattr(args, "cwd", None):
         operations.set_cwd(args.cwd)
     duration = args.timeout
@@ -267,8 +297,7 @@ def cli(argv):
     ]
     network = [
         ("interfaces", lambda: json_probe(["ip", "-json", "address", "show"], duration)),
-        ("routes", lambda: {family: json_probe(["ip", flag, "-json", "route", "show"], duration)
-                            for family, flag in (("ipv4", "-4"), ("ipv6", "-6"))}),
+        ("routes", lambda: _routes(duration)),
         ("listeners", lambda: _listeners(duration)),
     ]
     updates = ("package_updates", lambda: _updates(duration))

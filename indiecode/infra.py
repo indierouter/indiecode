@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 
+from . import policy
 from .ops_probe import (
     MAX_OUTPUT,
     ProbeError,
@@ -79,27 +80,42 @@ def _kube(args):
             "--request-timeout=" + str(args.timeout) + "s"]
 
 
-def _pod(row):
-    status = _object(row.get("status", {}))
-    containers = _records(status.get("containerStatuses", []))
-    return dict(
-        _only(status, ("phase", "reason", "startTime")),
-        containers=[dict(_only(item, ("name", "ready", "restartCount")),
-                         state={kind: _only(_object(state), ("reason", "exitCode"))
-                                for kind, state in _object(item.get("state", {})).items()
-                                if kind in ("running", "waiting", "terminated")})
-                    for item in containers],
+def _container_status(item):
+    entry = dict(
+        _only(item, ("name", "ready", "restartCount")),
+        state={kind: _only(_object(state or {}), ("reason", "exitCode"))
+               for kind, state in _object(item.get("state") or {}).items()
+               if kind in ("running", "waiting", "terminated")},
     )
+    last_state = {kind: _only(_object(state or {}), ("reason", "exitCode"))
+                  for kind, state in _object(item.get("lastState") or {}).items()
+                  if kind in ("running", "waiting", "terminated")}
+    if last_state:
+        entry["lastState"] = last_state
+    return entry
+
+
+def _pod(row):
+    status = _object(row.get("status") or {})
+    containers = _records(status.get("containerStatuses") or [])
+    init_containers = _records(status.get("initContainerStatuses") or [])
+    result = dict(
+        _only(status, ("phase", "reason", "startTime")),
+        containers=[_container_status(item) for item in containers],
+    )
+    if init_containers:
+        result["initContainers"] = [_container_status(item) for item in init_containers]
+    return result
 
 
 def _deploy(row):
-    return _only(_object(row.get("status", {})), ("replicas", "readyReplicas", "availableReplicas",
-                                                 "updatedReplicas", "unavailableReplicas"))
+    return _only(_object(row.get("status") or {}), ("replicas", "readyReplicas", "availableReplicas",
+                                                    "updatedReplicas", "unavailableReplicas"))
 
 
 def _event(row):
-    event = _only(row, ("type", "reason", "count", "eventTime", "firstTimestamp", "lastTimestamp"))
-    event["object"] = _only(_object(row.get("involvedObject", {})), ("kind", "name", "namespace"))
+    event = _only(row, ("type", "reason", "message", "count", "eventTime", "firstTimestamp", "lastTimestamp"))
+    event["object"] = _only(_object(row.get("involvedObject") or {}), ("kind", "name", "namespace"))
     return event
 
 
@@ -107,8 +123,8 @@ def _kubernetes(args):
     kinds = {"pods": _pod, "deployments": _deploy, "events": _event}
     data = _object(json_probe([*_kube(args), "get", args.resource, "--output=json"], args.timeout))
     rows = []
-    for row in _records(data.get("items")):
-        metadata = _only(_object(row.get("metadata", {})), ("name", "namespace", "creationTimestamp"))
+    for row in _records(data.get("items") or []):
+        metadata = _only(_object(row.get("metadata") or {}), ("name", "namespace", "creationTimestamp"))
         rows.append({**metadata, **kinds[args.resource](row)})
     return _page(rows, args.limit)
 
@@ -123,11 +139,11 @@ def _metrics(args):
             raise
         result = json_probe([*_kube(args), "get", "--raw=" + api + "v1beta1" + suffix], args.timeout)
     rows = []
-    for row in _records(_object(result).get("items")):
-        metadata = _only(_object(row.get("metadata", {})), ("name", "namespace"))
+    for row in _records(_object(result).get("items") or []):
+        metadata = _only(_object(row.get("metadata") or {}), ("name", "namespace"))
         containers = [{**_only(item, ("name",)),
-                       "usage": _only(_object(item.get("usage", {})), ("cpu", "memory"))}
-                      for item in _records(row.get("containers", []))]
+                       "usage": _only(_object(item.get("usage") or {}), ("cpu", "memory"))}
+                      for item in _records(row.get("containers") or [])]
         rows.append(dict(metadata, **_only(row, ("timestamp", "window")), containers=containers))
     return _page(rows, args.limit)
 
@@ -140,7 +156,9 @@ def _containers(args):
     if args.metrics:
         program += ["stats", "--no-stream", "--format", "{{json .}}" if docker else "json"]
         fields = ("ID", "Container", "Name", "CPUPerc", "MemUsage", "MemPerc", "NetIO",
-                  "BlockIO", "PIDs", "CID", "CPU", "MemUsageBytes", "Mem", "PIDS")
+                  "BlockIO", "PIDs", "CID", "CPU", "MemUsageBytes", "Mem", "PIDS",
+                  "id", "name", "cpu_time", "cpu_percent", "avg_cpu", "mem_usage",
+                  "mem_percent", "net_io", "block_io", "pids")
     else:
         program += ["ps", "--all", "--format", "{{json .}}" if docker else "json"]
         fields = ("ID", "Id", "Names", "Image", "State", "Status", "Ports")
@@ -177,9 +195,10 @@ def _plan(args):
     counts = Counter()
     changes = []
     destructive = []
-    for row in _records(plan.get("resource_changes", [])):
+    for row in _records(plan.get("resource_changes") or []):
         address = row.get("address")
-        actions = _object(row.get("change")).get("actions")
+        change_obj = _object(row.get("change"))
+        actions = change_obj.get("actions")
         if not isinstance(address, str) or not isinstance(actions, list) or not actions or not all(
             isinstance(action, str) for action in actions
         ):
@@ -189,7 +208,7 @@ def _plan(args):
         else:
             kind = "+".join(actions)
         counts[kind] += 1
-        if kind == "no-op" and "previous_address" not in row and "importing" not in row["change"]:
+        if kind == "no-op" and not row.get("previous_address") and not bool(change_obj.get("importing")):
             continue
         change = {**_only(row, ("address", "previous_address", "type", "mode", "action_reason")),
                   "actions": actions}
@@ -198,7 +217,7 @@ def _plan(args):
         else:
             changes.append(change)
     output_actions = []
-    for name, value in _object(plan.get("output_changes", {})).items():
+    for name, value in _object(plan.get("output_changes") or {}).items():
         actions = _object(value).get("actions")
         if isinstance(actions, list) and all(isinstance(action, str) for action in actions):
             if actions != ["no-op"]:
@@ -223,7 +242,11 @@ def _ansible(args):
     data = _object(json_probe(["ansible-inventory", "--inventory", str(inventory), "--list"],
                               args.timeout, cwd=Path("/"),
                               env={"ANSIBLE_CONFIG": os.devnull, "ANSIBLE_INVENTORY_ENABLED": plugins,
-                                   "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED": "true"}))
+                                   "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED": "true",
+                                   "ANSIBLE_VAULT_PASSWORD_FILE": None,
+                                   "ANSIBLE_VAULT_IDENTITY_LIST": None,
+                                   "ANSIBLE_VARS_PLUGINS": None,
+                                   "ANSIBLE_INVENTORY_PLUGINS": None}))
     groups = []
     for name, value in sorted(data.items()):
         if name != "_meta":
@@ -237,7 +260,11 @@ def _helm(args):
                            "--namespace", args.namespace, "--deployed", "--failed", "--pending",
                            "--uninstalled", "--superseded", "--uninstalling", "--max", str(args.limit),
                            "--output", "json"], args.timeout)
-    rows = _records(json.loads(stdout.strip() or "[]") or [])
+    try:
+        parsed = json.loads(stdout.strip() or "[]")
+    except (ValueError, RecursionError) as exc:
+        raise ProbeError("helm returned invalid JSON") from exc
+    rows = _records(parsed or [])
     return _page([_only(row, ("name", "namespace", "revision", "updated", "status",
                              "chart", "app_version")) for row in rows], args.limit)
 
@@ -329,7 +356,78 @@ def _ssh(args):
             "uptime_seconds": int(uptime), "memory_bytes": memory}
 
 
+def _parse_monitor_url(url):
+    from urllib.parse import unquote, urlsplit
+    origin = urlsplit(url)
+    try:
+        port = origin.port
+    except ValueError as exc:
+        raise ProbeError("supply an HTTP(S) origin without credentials or query") from exc
+    if (origin.scheme not in ("https", "http") or not origin.hostname
+            or origin.username is not None or origin.password is not None
+            or origin.query or origin.fragment):
+        raise ProbeError("supply an HTTP(S) origin without credentials or query")
+    raw_path = origin.path or ""
+    decoded_path = unquote(raw_path)
+    if (any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw_path)
+            or any(ord(ch) <= 32 or ord(ch) == 127 for ch in decoded_path)
+            or "\\" in raw_path or "\\" in decoded_path
+            or any(part in (".", "..") for part in decoded_path.split("/"))):
+        raise ProbeError("supply an HTTP(S) origin without credentials, query, or dot path segments")
+    if origin.scheme == "http" and origin.hostname not in ("127.0.0.1", "::1"):
+        raise ProbeError("use HTTPS for remote monitoring endpoints")
+    base_path = raw_path.rstrip("/")
+    origin_str = f"{origin.scheme}://{origin.netloc}{base_path}"
+    return origin.scheme, origin.hostname, port, base_path, origin_str
+
+
+def _scrub_token(data, token):
+    if len(token) < 3:
+        return data
+    if isinstance(data, str):
+        return data.replace(token, "[redacted]")
+    if not isinstance(data, (dict, list)):
+        return data
+    root = {} if isinstance(data, dict) else []
+    stack = [(data, root)]
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, dict):
+            for key, value in src.items():
+                clean_key = key.replace(token, "[redacted]") if isinstance(key, str) else key
+                if isinstance(value, str):
+                    dst[clean_key] = value.replace(token, "[redacted]")
+                elif isinstance(value, dict):
+                    child = {}
+                    dst[clean_key] = child
+                    stack.append((value, child))
+                elif isinstance(value, list):
+                    child = []
+                    dst[clean_key] = child
+                    stack.append((value, child))
+                else:
+                    dst[clean_key] = value
+        else:
+            for value in src:
+                if isinstance(value, str):
+                    dst.append(value.replace(token, "[redacted]"))
+                elif isinstance(value, dict):
+                    child = {}
+                    dst.append(child)
+                    stack.append((value, child))
+                elif isinstance(value, list):
+                    child = []
+                    dst.append(child)
+                    stack.append((value, child))
+                else:
+                    dst.append(value)
+    return root
+
+
 def _monitor(args):
+    # Compute and attach origin on the caller thread before spawning the worker.
+    scheme, hostname, port, base_path, origin_str = _parse_monitor_url(args.url)
+    args.origin = origin_str
     # Socket timeouts alone do not bound DNS resolution or a slow-response stream.
     import queue
     import threading
@@ -337,7 +435,7 @@ def _monitor(args):
 
     def read():
         try:
-            result.put(_monitor_request(args))
+            result.put(_monitor_request(args, (scheme, hostname, port, base_path)))
         except Exception as error:
             result.put(error)
     threading.Thread(target=read, daemon=True).start()
@@ -350,58 +448,62 @@ def _monitor(args):
     return response
 
 
-def _monitor_request(args):
-    """Read an instant Prometheus vector or Grafana dashboard metadata."""
+def _monitor_request(args, parsed=None):
+    """Read an instant Prometheus vector/scalar or Grafana dashboard metadata."""
     import contextlib
     import http.client
-    from urllib.parse import urlencode, urlsplit
-    origin = urlsplit(args.url)
-    if (origin.scheme not in ("https", "http") or not origin.hostname or origin.username is not None
-            or origin.query or origin.fragment or origin.path not in ("", "/")):
-        raise ProbeError("supply an HTTP(S) origin without credentials or query")
-    if origin.scheme == "http" and origin.hostname not in ("127.0.0.1", "::1"):
-        raise ProbeError("use HTTPS for remote monitoring endpoints")
-    args.origin = f"{origin.scheme}://{origin.netloc}"
+    from urllib.parse import urlencode
+    if parsed is None:
+        scheme, hostname, port, base_path, origin_str = _parse_monitor_url(args.url)
+        args.origin = origin_str
+    else:
+        scheme, hostname, port, base_path = parsed
     if args.command == "prometheus":
         if not args.query.strip() or len(args.query) > 4096:
             raise ProbeError("supply a PromQL expression of up to 4096 characters")
-        path = "/api/v1/query?" + urlencode({"query": args.query, "timeout": str(args.timeout)+"s"})
+        path = base_path + "/api/v1/query?" + urlencode({"query": args.query, "timeout": str(args.timeout) + "s"})
     else:
-        path = "/api/search?" + urlencode({"type": "dash-db", "limit": args.limit})
+        path = base_path + "/api/search?" + urlencode({"type": "dash-db", "limit": args.limit})
     headers = {"Accept": "application/json"}
+    token = ""
     if args.token_env:
         token = os.environ.get(args.token_env, "")
         if not token:
             raise ProbeError("monitoring token is unset")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
+            raise ProbeError("monitoring token contains invalid header characters")
         headers["Authorization"] = "Bearer " + token
-    connection = http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
+    connection = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
     try:
-        with contextlib.closing(connection(origin.hostname, origin.port, timeout=args.timeout)) as conn:
+        with contextlib.closing(connection(hostname, port, timeout=args.timeout)) as conn:
             conn.request("GET", path, headers=headers)
             resp = conn.getresponse()
             if resp.status != 200:
                 raise ProbeError(f"monitoring HTTP {resp.status}")
-            raw = resp.read(MAX_OUTPUT+1)
-    except http.client.HTTPException as exc:
-        raise ProbeError("monitoring request failed") from exc
+            raw = resp.read(MAX_OUTPUT + 1)
+    except (http.client.HTTPException, OSError, ValueError):
+        raise ProbeError("monitoring request failed") from None
     if len(raw) > MAX_OUTPUT:
         raise ProbeError("monitoring response exceeds size limit")
-    data = json.loads(raw)
-    if args.token_env:
-        def scrub(value):
-            if isinstance(value, str):
-                return value.replace(token, "[redacted]")
-            if isinstance(value, list):
-                return [scrub(item) for item in value]
-            if isinstance(value, dict):
-                return {scrub(k): scrub(v) for k, v in value.items()}
-            return value
-        data = scrub(data)
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ProbeError("monitoring endpoint returned invalid JSON") from None
+    if token:
+        data = _scrub_token(data, token)
     if args.command == "grafana":
         return _page([_only(row, ("uid", "title", "folderTitle", "url")) for row in _records(data)], args.limit)
-    if data.get("status") != "success" or data["data"]["resultType"] != "vector":
-        raise ProbeError("expected an instant vector response")
-    return _page([_only(row, ("metric", "value")) for row in _records(data["data"]["result"])], args.limit)
+    payload = _object(data)
+    body = _object(payload.get("data"))
+    result_type = body.get("resultType")
+    if payload.get("status") != "success" or result_type not in ("vector", "scalar"):
+        raise ProbeError("expected an instant vector or scalar response")
+    if result_type == "scalar":
+        scalar = body.get("result")
+        if not isinstance(scalar, list) or len(scalar) != 2:
+            raise ProbeError("expected a scalar [timestamp, value] response")
+        return {"resultType": "scalar", "value": scalar}
+    return _page([_only(row, ("metric", "value")) for row in _records(body.get("result"))], args.limit)
 
 
 def cli(argv):
@@ -454,6 +556,7 @@ def cli(argv):
             sub.add_argument("--profile", type=_target, required=True)
     args = parser.parse_args(argv)
     STATE.JSON_MODE = args.json
+    policy.require_valid()
     name = {"k8s": "kubernetes", "opentofu": "tofu"}.get(args.command, args.command)
     engine = getattr(args, "engine", None)
     fields, collect = {

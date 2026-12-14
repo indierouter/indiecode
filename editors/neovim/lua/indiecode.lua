@@ -9,12 +9,23 @@ local function notify(text, level)
   vim.notify(text, level or vim.log.levels.INFO, { title = 'Indiecode' })
 end
 
+local function valid_resume_id(resume)
+  return type(resume) == 'string' and #resume <= 128 and resume:match('^[A-Za-z0-9][A-Za-z0-9_.-]*$') ~= nil
+end
+
+local function create_buffer()
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].filetype = 'markdown'
+  return buf
+end
+
 local function output(client, text)
-  if not api.nvim_buf_is_valid(client.buffer) then return end
+  if type(text) ~= 'string' or not api.nvim_buf_is_valid(client.buffer) then return end
   local buf = client.buffer
   local count = api.nvim_buf_line_count(buf)
   local tail = api.nvim_buf_get_lines(buf, count - 1, count, false)[1] or ''
-  local lines = vim.split(tail .. text:gsub('\r', ''), '\n', { plain = true })
+  local lines = vim.split(tail .. text:gsub('\r', ''):gsub('%z', ''), '\n', { plain = true })
   lines = vim.list_slice(lines, math.max(1, #lines - 1999))
   for i, line in ipairs(lines) do
     if #line > 8192 then lines[i] = vim.fn.strcharpart(line, 0, 2048) .. ' …' end
@@ -30,6 +41,9 @@ local function output(client, text)
 end
 
 local function show(client)
+  if not api.nvim_buf_is_valid(client.buffer) then
+    client.buffer = create_buffer()
+  end
   if vim.fn.bufwinid(client.buffer) ~= -1 then return end
   local current = api.nvim_get_current_win()
   vim.cmd('botright 12split')
@@ -51,62 +65,95 @@ local function stop(client)
   end, 3000)
 end
 
+local function handle_line(client, line)
+  local ok, packet = pcall(vim.json.decode, line)
+  if not ok then
+    output(client, line .. '\n')
+    return
+  end
+  if type(packet) ~= 'table' then return end
+  if packet.type == 'ready' then
+    if client.ready or packet.protocol ~= 1 or type(packet.session_id) ~= 'string' then
+      output(client, '\n[Unexpected Indiecode RPC handshake]\n')
+      stop(client)
+      return
+    end
+    client.ready = true
+    output(client, '[session ' .. packet.session_id .. ']\n')
+    if client.waiting then
+      local waiting = client.waiting
+      client.waiting = nil
+      local write_ok, err = pcall(client.process.write, client.process, waiting)
+      if not write_ok then
+        notify(tostring(err), vim.log.levels.ERROR)
+        stop(client)
+      end
+    end
+  elseif packet.type == 'event' and client.active ~= nil and packet.id == client.active then
+    local event = packet.event
+    if type(event) == 'table' then
+      if event.type == 'content_delta' and type(event.text) == 'string' then
+        if event.text ~= '' then
+          client.streamed = true
+          output(client, event.text)
+        end
+      elseif event.type == 'tool_call' then
+        client.streamed = false
+        local name = type(event.name) == 'string' and event.name or tostring(event.name)
+        output(client, '\n[tool ' .. name .. ']\n')
+      elseif event.type == 'verification' then
+        output(client, '\n[verification ' .. (event.ok == true and 'passed' or 'failed') .. ']\n')
+      end
+    end
+  elseif packet.type == 'done' or packet.type == 'aborted' or packet.type == 'error' then
+    if client.active ~= nil and packet.id == client.active then
+      client.active = nil
+      if packet.type == 'done' and type(packet.result) == 'string' and packet.result ~= '' and not client.streamed then
+        output(client, packet.result)
+      end
+      client.streamed = false
+    end
+    local detail = type(packet.error) == 'string' and packet.error ~= '' and packet.error or packet.type
+    output(client, '\n[' .. detail .. ']\n')
+  elseif packet.type == 'status' then
+    local status = (packet.active == nil or packet.active == vim.NIL) and 'idle' or 'working'
+    local session_id = type(packet.session_id) == 'string' and packet.session_id or tostring(packet.session_id)
+    output(client, '\n[' .. session_id .. ' · ' .. status .. ']\n')
+  end
+end
+
 local function receive(client, data)
   if client.closing then return end
   local raw = client.part .. data
   local start = 1
+  local lines = {}
+  local oversized = false
   while true do
     local finish = raw:find('\n', start, true)
     if not finish then break end
     if finish - start + 1 > MAX_RESPONSE then
-      output(client, '\n[Indiecode response exceeds 8 MiB]\n')
-      stop(client)
-      return
+      oversized = true
+      start = finish + 1
+      break
     end
-    local line = raw:sub(start, finish - 1)
-    local ok, packet = pcall(vim.json.decode, line)
-    if not ok then
-      output(client, line .. '\n')
-    elseif type(packet) == 'table' then
-      if packet.type == 'ready' then
-        if packet.protocol ~= 1 or type(packet.session_id) ~= 'string' then
-          output(client, '\n[Unexpected Indiecode RPC handshake]\n')
-          stop(client)
-          return
-        end
-        client.ready = true
-        output(client, '[session ' .. packet.session_id .. ']\n')
-        if client.waiting then
-          client.process:write(client.waiting)
-          client.waiting = nil
-        end
-      elseif packet.type == 'event' and packet.id == client.active then
-        local event = packet.event
-        if type(event) == 'table' then
-          if event.type == 'content_delta' and type(event.text) == 'string' then
-            client.streamed = true
-            output(client, event.text)
-          elseif event.type == 'tool_call' then
-            output(client, '\n[tool ' .. tostring(event.name) .. ']\n')
-          elseif event.type == 'verification' then
-            output(client, '\n[verification ' .. (event.ok and 'passed' or 'failed') .. ']\n')
-          end
-        end
-      elseif packet.type == 'done' or packet.type == 'aborted' or packet.type == 'error' then
-        if packet.id == client.active then
-          client.active = nil
-          if packet.type == 'done' and not client.streamed then output(client, packet.result or '') end
-        end
-        output(client, '\n[' .. (packet.error or packet.type) .. ']\n')
-      elseif packet.type == 'status' then
-        local status = packet.active == vim.NIL and 'idle' or 'working'
-        output(client, '\n[' .. tostring(packet.session_id) .. ' · ' .. status .. ']\n')
-      end
-    end
+    lines[#lines + 1] = raw:sub(start, finish - 1)
     start = finish + 1
   end
-  client.part = raw:sub(start)
-  if #client.part > MAX_RESPONSE then
+  client.part = oversized and '' or raw:sub(start)
+  for _, line in ipairs(lines) do
+    if client.closing then return end
+    local ok, err = pcall(handle_line, client, line)
+    if not ok then
+      notify('Indiecode RPC error: ' .. tostring(err), vim.log.levels.ERROR)
+    end
+  end
+  if oversized and not client.closing then
+    output(client, '\n[Indiecode response exceeds 8 MiB]\n')
+    stop(client)
+    return
+  end
+  if not client.closing and #client.part > MAX_RESPONSE then
+    client.part = ''
     output(client, '\n[Indiecode response exceeds 8 MiB]\n')
     stop(client)
   end
@@ -114,12 +161,14 @@ end
 
 local function start(cwd, resume)
   if sessions[cwd] then return sessions[cwd] end
-  local client = { cwd = cwd, sequence = 0, part = '', buffer = api.nvim_create_buf(false, true) }
-  vim.bo[client.buffer].modifiable = false
-  vim.bo[client.buffer].filetype = 'markdown'
+  if resume ~= nil and not valid_resume_id(resume) then
+    notify('Invalid Indiecode session ID', vim.log.levels.ERROR)
+    return nil
+  end
+  local client = { cwd = cwd, sequence = 0, part = '', buffer = create_buffer() }
   local argv = { config.executable, '--rpc', '--no-extensions', '--cwd', cwd }
   if config.plan then argv[#argv + 1] = '--plan' end
-  if resume then vim.list_extend(argv, { '--resume', resume }) end
+  if resume ~= nil then argv[#argv + 1] = '--resume=' .. resume end
   local options = {
     cwd = cwd,
     stdin = true,

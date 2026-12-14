@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal stdio MCP server for testing my-harness's MCP client."""
+"""Minimal stdio MCP server for testing indiecode's MCP client."""
 import json
 import sys
 

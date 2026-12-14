@@ -7,7 +7,7 @@ import threading
 
 from pathlib import Path
 
-from . import core, operations, permissions, providers
+from . import core, operations, permissions, policy, providers
 from .execution_context import _TOOL_CONTEXT
 from .state import STATE, _emit
 
@@ -16,8 +16,18 @@ _DISABLED = {"jobs", "memory", "revert", "task"}
 
 
 def _install_policy(workspace, source):
+    workspace = Path(workspace).resolve()
+    source = Path(source).resolve()
     check_permission = permissions.check_permission
     check_dangerous_path = permissions.check_dangerous_path
+
+    def _deny(name, reason, profile=None):
+        profile = policy.active_profile(source) if profile is None else profile
+        try:
+            policy.audit("permission", profile=profile, tool=name, decision="deny")
+        except (OSError, ValueError, RuntimeError) as exc:
+            return "deny", f"operator audit is unavailable: {exc}"
+        return "deny", reason
 
     def danger(path):
         try:
@@ -34,7 +44,7 @@ def _install_policy(workspace, source):
 
     def check(name, args):
         if name in _DISABLED or (name == "bash" and args.get("background")):
-            return "deny", "team workers use bounded, foreground tasks"
+            return _deny(name, "team workers use bounded, foreground tasks")
         if name not in _FILES:
             return check_permission(name, args)
         try:
@@ -42,13 +52,16 @@ def _install_policy(workspace, source):
             resolved = (workspace / target).resolve()
             relative = resolved.relative_to(workspace)
         except (OSError, RuntimeError, ValueError):
-            return "deny", "path is outside the team worktree"
+            return _deny(name, "path is outside the team worktree")
         if ".git" in relative.parts:
-            return "deny", "path is Git metadata"
+            return _deny(name, "path is Git metadata")
+        profile = policy.active_profile(source)
+        if profile.error:
+            return _deny(name, profile.error, profile=profile)
         original = {**args, "path": str(source / relative)}
-        for rule in STATE.PERMISSIONS.get("deny", []):
+        for rule in (*STATE.PERMISSIONS.get("deny", []), *profile.deny):
             if permissions._rule_matches(rule, name, original):
-                return "deny", f"matches deny rule '{rule}'"
+                return _deny(name, f"matches deny rule '{rule}'", profile=profile)
         return check_permission(name, args)
 
     permissions.check_permission = check
@@ -101,9 +114,8 @@ def main():
     STATE.SPOOL_DIR = Path(request["state"]) / "spool"
     STATE.CHECKPOINTS_ENABLED = False
     STATE.BASH_INHERIT_API_KEYS = False
-    from .policy import active_profile
-    STATE.POLICY_CWD = Path(request["source"])
-    if active_profile(STATE.POLICY_CWD).read_only:
+    STATE.POLICY_CWD = Path(request["source"]).resolve()
+    if policy.active_profile(STATE.POLICY_CWD).read_only:
         STATE.MODE = STATE.PERMISSIONS["mode"] = "plan"
     if request.get("tools") is not None:
         _DISABLED.update(set(core.STATE.TOOLS) - set(request["tools"]))

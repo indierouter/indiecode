@@ -107,6 +107,8 @@ For first-time setup, create `.indiecode-server-keys` with a generated key and e
   INDIECODE_SERVER_API_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
   export INDIECODE_SERVER_API_KEY
   printf '%s\n' "$INDIECODE_SERVER_API_KEY" > .indiecode-server-keys
+  # If your host UID differs from container UID 1000, make the key file readable by UID/GID 1000
+  # (for example: sudo chown 1000:1000 .indiecode-server-keys, or chgrp 1000 .indiecode-server-keys && chmod 640 .indiecode-server-keys).
   docker compose up --build -d --wait
   python3 sdk.py --server http://127.0.0.1:8080 --mode plan --cwd . 'Summarize this workspace'
 )

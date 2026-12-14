@@ -242,6 +242,10 @@ def tool_codemode(code: str, timeout: int = 120):
             if not calls_list:
                 return []
             workers = max(1, min(int(max_workers or 8), 8, len(calls_list)))
+            if any(getattr(STATE, "BUDGET", ())):
+                workers = 1
+            elif any(isinstance(it, (tuple, list)) and it and str(it[0]) == "task" for it in calls_list):
+                workers = min(workers, _core.workflows.task_parallelism(len(calls_list)))
             out = [None] * len(calls_list)
 
             def _one(idx, item):
@@ -288,14 +292,48 @@ def tool_codemode(code: str, timeout: int = 120):
         _bump_emit()
         console_lines.append(" ".join(v if isinstance(v, str) else str(v) for v in vals))
 
+    def _filter_store_value(val):
+        if isinstance(val, str):
+            return _core.workflows.filter_output(val)
+        if isinstance(val, list):
+            return [_filter_store_value(v) for v in val]
+        if isinstance(val, dict):
+            out = {}
+            for dk, dv in val.items():
+                fk = _core.workflows.filter_output(str(dk))
+                fv = _filter_store_value(dv)
+                if isinstance(fv, str):
+                    probe = json.dumps({fk: fv})
+                    scrubbed = _core.workflows.filter_output(probe)
+                    if scrubbed != probe:
+                        try:
+                            fv = next(iter(json.loads(scrubbed).values()))
+                        except (ValueError, StopIteration):
+                            fv = "[redacted]"
+                out[fk] = fv
+            return out
+        return val
+
     def _store_fn(key: str, value=None):
-        k = str(key)
+        k = _core.workflows.filter_output(str(key))
         if value is None:
             if k in working_store:
                 del working_store[k]
                 store_dirty[0] = True
             return None
-        enc = _untraced(json.dumps, value)
+        raw_enc = _untraced(json.dumps, value)
+        if len(raw_enc) > CODEMODE_STORE_MAX_ITEM:
+            raise ValueError(f"store('{k}') exceeds {CODEMODE_STORE_MAX_ITEM} char limit")
+        filtered_val = _untraced(_filter_store_value, json.loads(raw_enc))
+        if isinstance(filtered_val, str):
+            probe = json.dumps({k: filtered_val})
+            scrubbed = _untraced(_core.workflows.filter_output, probe)
+            if scrubbed != probe:
+                try:
+                    filtered_val = next(iter(json.loads(scrubbed).values()))
+                except (ValueError, StopIteration):
+                    filtered_val = "[redacted]"
+        enc = _untraced(json.dumps, filtered_val)
         if len(enc) > CODEMODE_STORE_MAX_ITEM:
             raise ValueError(f"store('{k}') exceeds {CODEMODE_STORE_MAX_ITEM} char limit")
         candidate = {**working_store, k: json.loads(enc)}
@@ -414,7 +452,7 @@ def tool_codemode(code: str, timeout: int = 120):
     if script_err is not None:
         sections.append(f"Script error: {script_err}")
 
-    full_out = "\n".join(sections)
+    full_out = _core.workflows.filter_output("\n".join(sections))
     if len(full_out) > max_out_chars:
         spool_path = spool_output(full_out, tag="codemode")
         head_n = int(max_out_chars * 0.7)

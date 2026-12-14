@@ -12,12 +12,12 @@ import threading
 import time
 import uuid
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import permissions, providers
-from .state import REASONING_EFFORT_LEVELS, STATE, _redact, sanitize_display_text
+from . import permissions, policy, providers
+from .state import REASONING_EFFORT_LEVELS, STATE, sanitize_display_text
 from .team_git import PatchConflict, TeamGit, TeamGitError, git_environment, identify_repo, save_patch
 from .tools.common import ensure_private_directory, write_private_json
 
@@ -133,27 +133,54 @@ def _log_entry(log, event):
         fp.write(json.dumps(event, ensure_ascii=True) + "\n")
 
 
-def _read_worker(stream, log, report):
+def _filter(value, cwd=None):
+    return policy.filter_output(str(value), cwd=cwd)
+
+
+def _filter_event(value, cwd=None):
+    if isinstance(value, str):
+        return policy.filter_output(value, cwd=cwd)
+    if isinstance(value, dict):
+        return {k: v if k == "type" else _filter_event(v, cwd) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_filter_event(item, cwd) for item in value]
+    return value
+
+
+def _counted_attempts(task):
+    return sum(1 for attempt in task["attempts"] if attempt.get("status") != "interrupted")
+
+
+def _read_worker(stream, log, report, lock=None, source=None):
     stored = 0
+    guard = lock if lock is not None else nullcontext()
     with stream:
         while raw := stream.readline(_EVENT_BYTES + 1):
+            oversized = len(raw) > _EVENT_BYTES
+            if oversized and not raw.endswith(b"\n"):
+                while chunk := stream.readline(_EVENT_BYTES):
+                    if chunk.endswith(b"\n"):
+                        break
             text = raw.decode("utf-8", "replace").rstrip("\r\n")
             try:
-                event = json.loads(text) if len(raw) <= _EVENT_BYTES else None
+                event = json.loads(text) if not oversized else None
             except (ValueError, RecursionError):
                 event = None
             if not isinstance(event, dict):
-                event = {"type": "diagnostic", "message": _redact(text[:4000])}
+                event = {"type": "diagnostic", "message": _filter(text, source)[:4000]}
+            else:
+                event = _filter_event(event, source)
             kind = event.get("type")
-            if kind == "done" and isinstance(event.get("result"), str):
-                report["result"] = _redact(event["result"][:_HANDOFF_CHARS])
-            elif kind == "error":
-                report["error"] = _redact(str(event.get("error", "worker error"))[:4000])
-                report["reason"] = str(event.get("reason", "failed"))
-            elif kind == "session" and isinstance(event.get("session_id"), str):
-                report["session_id"] = _redact(event["session_id"])
-            elif kind == "usage":
-                report["usage"] = {field: event.get(field) for field in ("total_tokens", "requests", "cost_usd")}
+            with guard:
+                if kind == "done" and isinstance(event.get("result"), str):
+                    report["result"] = event["result"][:_HANDOFF_CHARS]
+                elif kind == "error":
+                    report["error"] = str(event.get("error", "worker error"))[:4000]
+                    report["reason"] = str(event.get("reason", "failed"))
+                elif kind == "session" and isinstance(event.get("session_id"), str):
+                    report["session_id"] = event["session_id"]
+                elif kind == "usage":
+                    report["usage"] = {field: event.get(field) for field in ("total_tokens", "requests", "cost_usd")}
             if 0 <= stored < _LOG_BYTES:
                 _log_entry(log, event)
                 stored += len(raw)
@@ -163,20 +190,21 @@ def _read_worker(stream, log, report):
 
 
 def _stop_process(process):
-    try:
-        if os.name == "posix":
-            os.killpg(process.pid, signal.SIGTERM)
-        else:
-            process.terminate()
-        process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        if os.name == "posix":
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
-        process.wait(timeout=2)
-    except ProcessLookupError:
-        pass
+    for force in (False, True):
+        try:
+            if os.name == "posix":
+                os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+            elif force:
+                process.kill()
+            else:
+                process.terminate()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            process.wait(timeout=2)
+            return
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
 
 def _run_worker(directory, request, mode, deadline, interrupted, log):
@@ -184,6 +212,7 @@ def _run_worker(directory, request, mode, deadline, interrupted, log):
     env.update(INDIECODE_HOME=str(STATE.HARNESS_HOME.expanduser().resolve()),
                INDIECODE_CWD=str(directory), INDIECODE_MODE=mode)
     report = {}
+    report_lock = threading.Lock()
     with tempfile.TemporaryFile() as stdin:
         stdin.write(json.dumps(request).encode("utf-8"))
         stdin.seek(0)
@@ -191,7 +220,11 @@ def _run_worker(directory, request, mode, deadline, interrupted, log):
                                str(Path(__file__).resolve().parent.parent)],
                               cwd=directory, env=env, stdin=stdin, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, start_new_session=os.name == "posix") as worker:
-            reader = threading.Thread(target=_read_worker, args=(worker.stdout, log, report), daemon=True)
+            reader = threading.Thread(
+                target=_read_worker,
+                args=(worker.stdout, log, report, report_lock, request.get("source")),
+                daemon=True,
+            )
             reader.start()
             reason = None
             while worker.poll() is None:
@@ -201,13 +234,15 @@ def _run_worker(directory, request, mode, deadline, interrupted, log):
                     break
                 time.sleep(0.05)
             reader.join(timeout=2)
+            with report_lock:
+                snapshot = dict(report)
             if reader.is_alive():
                 reason = reason or "output_incomplete"
             if reason is not None:
-                report.update(reason=reason, error=f"worker {reason.replace('_', ' ')}")
-            elif worker.returncode or "result" not in report:
-                report.setdefault("error", f"worker exited {worker.returncode} without completing the task")
-    return report
+                snapshot.update(reason=reason, error=f"worker {reason.replace('_', ' ')}")
+            elif worker.returncode or "result" not in snapshot:
+                snapshot.setdefault("error", f"worker exited {worker.returncode} without completing the task")
+    return snapshot
 
 
 @contextmanager
@@ -287,6 +322,8 @@ class TeamRun:
             else:
                 before = self.git.tree(path)
                 settings = {**self.state["settings"], **{key: task[key] for key in ("model", "provider") if key in task}}
+                if settings.get("model", "").startswith("@") and "provider" not in task:
+                    settings.pop("provider", None)
                 for field in ("max_tokens", "max_cost_usd"):
                     caps = [v for v in (task.get(field), self.state["limits"].get(field)) if v is not None]
                     if caps:
@@ -301,14 +338,14 @@ class TeamRun:
                 if "error" not in report and role == "implement":
                     save_patch(self.patch_path(task_id), self.git.patch(path, before))
         except PatchConflict as exc:
-            report = {"reason": "conflict", "error": _redact(exc)}
+            report = {"reason": "conflict", "error": _filter(exc, self.source)}
         except (OSError, ValueError, TeamGitError, subprocess.SubprocessError) as exc:
-            report = {"reason": "setup" if role != "verify" else "verification_failed", "error": _redact(exc)}
+            report = {"reason": "setup" if role != "verify" else "verification_failed", "error": _filter(exc, self.source)}
         finally:
             try:
                 self.git.remove_worktree(path)
             except (TeamGitError, OSError, subprocess.SubprocessError) as exc:
-                _log_entry(log, {"type": "cleanup_error", "error": _redact(exc)})
+                _log_entry(log, {"type": "cleanup_error", "error": _filter(exc, self.source)})
         _log_entry(log, {"type": "attempt_end", "attempt": number, "timestamp": time.time(), **report})
         return report
 
@@ -337,35 +374,51 @@ class TeamRun:
         try:
             report = future.result()
         except Exception as exc:
-            report = {"error": _redact(exc), "reason": "setup"}
+            report = {"error": _filter(exc, self.source), "reason": "setup"}
         task = self.active_tasks[task_id]
-        status = "succeeded"
+        status = attempt_status = "succeeded"
         if "error" in report:
             reason = report.get("reason")
-            if reason == "budget":
-                status = "budget_exhausted"
+            if reason == "interrupted":
+                status = "pending"
+                attempt_status = "interrupted"
+            elif reason == "budget":
+                status = attempt_status = "budget_exhausted"
             elif reason == "conflict":
-                status = "conflict"
-            elif reason in {"blocked", "denied", "configuration"} or len(task["attempts"]) > self.state["limits"]["retries"]:
-                status = "failed"
+                status = attempt_status = "conflict"
+            elif reason in {"blocked", "denied", "configuration"} or _counted_attempts(task) > self.state["limits"]["retries"]:
+                status = attempt_status = "failed"
             else:
                 status = "pending"
+                attempt_status = "failed"
         task["status"] = status
-        task["attempts"][-1].update(report, status="failed" if status == "pending" else status, finished=time.time())
+        task["attempts"][-1].update(report, status=attempt_status, finished=time.time())
         self.save()
 
     def _recover(self):
+        worktrees = self.directory / "worktrees"
+        if worktrees.is_dir():
+            for entry in list(worktrees.iterdir()):
+                try:
+                    self.git.remove_worktree(entry)
+                except (TeamGitError, OSError, subprocess.SubprocessError):
+                    pass
+        try:
+            self.git.prune_worktrees()
+        except (TeamGitError, OSError, subprocess.SubprocessError):
+            pass
         for task in self.active_tasks.values():
             if task["status"] == "running":
                 task["attempts"][-1].update(status="interrupted", finished=time.time(),
                                             error="the previous controller stopped")
-                task["status"] = ("pending" if len(task["attempts"]) <= self.state["limits"]["retries"]
+                task["status"] = ("pending" if _counted_attempts(task) <= self.state["limits"]["retries"]
                                   else "failed")
 
     def run(self, *, resume=False):
         with _controller_lock(self.directory):
             if resume:
                 self.state = _load_state(self.directory)
+                self.tasks = manifest_tasks(self.state["manifest"])
                 self.active_tasks = self.state["tasks"]
                 if self.state["status"] in _TERMINAL:
                     raise TeamError(f"team run is already {self.state['status']}")
@@ -404,7 +457,7 @@ class TeamRun:
                     if future.done():
                         self._finish(task_id, running.pop(task_id))
                 pause = self.paused.exists() or self.interrupted.is_set()
-                remaining = limits["max_attempts"] - sum(len(task["attempts"]) for task in self.active_tasks.values())
+                remaining = limits["max_attempts"] - sum(_counted_attempts(task) for task in self.active_tasks.values())
                 budget = time.monotonic() < deadline and remaining > 0
                 for task_id, task in self.active_tasks.items():
                     if task["status"] != "pending":
@@ -413,10 +466,12 @@ class TeamRun:
                     if any(status in _TERMINAL - {"succeeded"} for status in deps):
                         task["status"] = "blocked"
                         task["error"] = "a prerequisite did not succeed"
+                    elif pause:
+                        continue
                     elif not budget or remaining <= 0:
                         task["status"] = "budget_exhausted"
                         task["error"] = "team attempt or time budget exhausted"
-                    elif not pause and all(status == "succeeded" for status in deps) and len(running) < limits["jobs"]:
+                    elif all(status == "succeeded" for status in deps) and len(running) < limits["jobs"]:
                         running[task_id] = self._start(task_id, pool, deadline)
                         remaining -= 1
                 now = time.monotonic()
@@ -434,9 +489,9 @@ class TeamRun:
             try:
                 self._integrate()
             except PatchConflict as exc:
-                self.state.update(status="conflict", error=_redact(exc))
+                self.state.update(status="conflict", error=_filter(exc, self.source))
             except (TeamGitError, OSError, subprocess.SubprocessError) as exc:
-                self.state.update(status="failed", error=_redact(exc))
+                self.state.update(status="failed", error=_filter(exc, self.source))
             else:
                 self.state["status"] = "succeeded"
         else:
@@ -601,7 +656,7 @@ def _team_cli(argv):
             run.state["status"] = "pending"
             run.save()
     except (TeamGitError, OSError, subprocess.SubprocessError) as exc:
-        run.state.update(status="failed", error=_redact(exc))
+        run.state.update(status="failed", error=_filter(exc, source))
         run.save()
         run.display()
         return 1
@@ -653,17 +708,20 @@ def _agents_cli(argv):
                 raise TeamError("choose a pending or failed model task")
             if run.state["status"] not in ("failed", "paused"):
                 raise TeamError("pause the team before reassigning tasks")
-            if sum(len(t["attempts"]) for t in run.active_tasks.values()) >= run.state["limits"]["max_attempts"]:
+            if sum(_counted_attempts(t) for t in run.active_tasks.values()) >= run.state["limits"]["max_attempts"]:
                 raise TeamError("no attempts remain in the team budget")
             for entry in run.state["manifest"]["tasks"]:
                 if entry["id"] == args.task:
                     entry["model"] = args.model
+                    if args.model.startswith("@"):
+                        entry.pop("provider", None)
             run.tasks = manifest_tasks(run.state["manifest"])
             for key, record in run.active_tasks.items():
                 if key == args.task or (record["status"] == "blocked" and args.task in _ancestors(run.tasks, key)):
                     record.update(status="pending")
                     record.pop("error", None)
             run.state["status"] = "paused"
+            run.state.pop("error", None)
             run.save()
     if args.action == "logs":
         _show_logs(run, args.task, args.tail)
@@ -685,7 +743,7 @@ def cli(argv):
     try:
         return (_team_cli if argv[0] == "team" else _agents_cli)(argv[1:])
     except (TeamError, TeamGitError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        message = _redact(exc)
+        message = _filter(exc)
         if "--json" in argv:
             print(json.dumps({"type": "error", "error": message}), flush=True)
         else:

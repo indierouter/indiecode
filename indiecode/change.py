@@ -11,8 +11,8 @@ import sys
 import time
 import uuid
 
-from . import operations, permissions, providers
-from .state import STATE, _emit, _redact, sanitize_display_text
+from . import operations, permissions, policy, providers
+from .state import STATE, _emit, sanitize_display_text
 from .tools.common import ToolResult, ensure_private_directory, write_private_json, write_private_text
 from .tools.file_ops import _file_version, _open_regular, _replace_file, _validate_file, tool_bash
 
@@ -58,13 +58,15 @@ def _shell_change(argv):
     decisions = {name: permissions.check_permission("bash", {"command": cmd})
                  for name, cmd in steps.items()}
     if args.json:
-        _emit(dict(type="change_plan", **plan, policy=decisions, sha256=digest))
+        safe_plan = {**plan, "steps": {k: policy.filter_output(v) for k, v in steps.items()}}
+        safe_decisions = {k: (d, policy.filter_output(r)) for k, (d, r) in decisions.items()}
+        _emit(dict(type="change_plan", **safe_plan, policy=safe_decisions, sha256=digest))
         return
     print("Planned change (commands run in separate shells)", file=sys.stderr)
-    print(json.dumps(plan, indent=2), file=sys.stderr)
+    print(sanitize_display_text(policy.filter_output(json.dumps(plan, indent=2))), file=sys.stderr)
     for name, (decision, reason) in decisions.items():
         if decision != "allow":
-            print(f"{name}  {decision}  {sanitize_display_text(reason)}", file=sys.stderr)
+            print(f"{name}  {decision}  {sanitize_display_text(policy.filter_output(reason))}", file=sys.stderr)
     if not args.execute:
         print("Preview only. Use --execute to request approval.", file=sys.stderr)
         return
@@ -78,11 +80,15 @@ def _shell_change(argv):
     if sys.stdin.readline().strip() != phrase:
         raise PermissionError("change was not approved")
 
-    path = STATE.HARNESS_HOME / "changes" / (uuid.uuid4().hex + ".json")
+    directory = _settings_root()
+    ensure_private_directory(directory)
+    if os.name == "posix":
+        directory = _private_directory(directory)
+    path = directory / (uuid.uuid4().hex + ".json")
     receipt = dict(sha256=digest, cwd=plan["cwd"], uid=plan["uid"], started=time.time(),
                    timeout=args.timeout, status="running", steps=[])
-    write_private_json(path, receipt)
-    print(f"Receipt {path}", file=sys.stderr)
+    _receipt_write(path, receipt)
+    print(sanitize_display_text(policy.filter_output(f"Receipt {path}")), file=sys.stderr)
     code = 0
     for name, command in steps.items():
         if name == "rollback" and not code:
@@ -102,11 +108,22 @@ def _shell_change(argv):
             receipt["status"] = "verified"
         # Diagnostic output must never prevent a compensating command.
         try:
-            print(name, sanitize_display_text(_redact(result.text)), file=sys.stderr, flush=True)
+            print(name, sanitize_display_text(policy.filter_output(result.text)), file=sys.stderr, flush=True)
         except OSError:
             pass
     receipt["finished"] = time.time()
-    write_private_json(path, receipt)
+    try:
+        _receipt_write(path, receipt)
+    except OSError as exc:
+        try:
+            print(sanitize_display_text(policy.filter_output(f"receipt update failed: {exc}")),
+                  file=sys.stderr)
+        except OSError:
+            pass
+    try:
+        policy.audit("change_executed", tool="bash", status=receipt["status"])
+    except (OSError, ValueError, RuntimeError):
+        pass
     return code
 
 
@@ -228,11 +245,12 @@ def _plan_digest(plan):
 
 def _receipt_write(path, receipt):
     write_private_json(path, receipt)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def _verify_file(target, expected):
@@ -255,7 +273,7 @@ def _rollback_file(target, before, plan, parent_fd):
 
 
 def _check_step(plan, receipt, name):
-    command = plan.get("steps", {}).get(name)
+    command = (plan.get("steps") or {}).get(name)
     if not command:
         return
     result = _step(command, plan["timeout"])
@@ -264,7 +282,7 @@ def _check_step(plan, receipt, name):
     if result.metadata.get("interrupted"):
         raise KeyboardInterrupt
     if not result.ok:
-        raise OSError(f"{name} failed: " + _redact(result.text[-1000:]))
+        raise OSError(f"{name} failed: " + sanitize_display_text(policy.filter_output(result.text[-1000:])))
 
 
 def _apply_file(target, plan, before, after, preview_info):
@@ -288,41 +306,61 @@ def _apply_file(target, plan, before, after, preview_info):
                    "started": time.time(), "status": "running"}
         write_private_text(path.with_suffix(".before"), before)
         _receipt_write(path, receipt)
-        print(sanitize_display_text(f"Receipt {path}"), file=sys.stderr, flush=True)
+        print(sanitize_display_text(policy.filter_output(f"Receipt {path}")), file=sys.stderr, flush=True)
+        replaced = False
         try:
             if before != after:
                 _replace_file(target, target, current, after.encode("utf-8"))
+                replaced = True
             os.fsync(parent_fd)
             _verify_file(target, plan["after"])
             for step in ("validate", "reload", "check"):
-                if step in plan.get("steps", {}):
+                if step in (plan.get("steps") or {}):
                     receipt["phase"] = step
                     _receipt_write(path, receipt)
                     _check_step(plan, receipt, step)
             _verify_file(target, plan["after"])
         except (OSError, ValueError, KeyboardInterrupt) as exc:
-            receipt["error"] = str(exc) or "interrupted"
+            receipt["error"] = policy.filter_output(str(exc)) or "interrupted"
             code = 130 if isinstance(exc, KeyboardInterrupt) else 4
-            try:
-                _rollback_file(target, before, plan, parent_fd)
-                if receipt.get("phase") == "reload" or any(c["step"] == "reload" for c in receipt.get("checks", ())):
-                    _check_step(plan, receipt, "reload")
-                    _check_step(plan, receipt, "check")
-                receipt["status"] = "rolled_back"
-            except (OSError, ValueError, KeyboardInterrupt) as rollback:
-                receipt["status"] = "rollback_failed"
-                receipt["rollback_error"] = str(rollback) or "interrupted"
-                code = 5
+            reloaded = receipt.get("phase") == "reload" or any(
+                c["step"] == "reload" for c in receipt.get("checks", ())
+            )
+            if not replaced and not reloaded:
+                receipt["status"] = "failed"
+            else:
+                try:
+                    if replaced:
+                        _rollback_file(target, before, plan, parent_fd)
+                    if reloaded:
+                        _check_step(plan, receipt, "reload")
+                        _check_step(plan, receipt, "check")
+                    receipt["status"] = "rolled_back"
+                except (OSError, ValueError, KeyboardInterrupt) as rollback:
+                    receipt["status"] = "rollback_failed"
+                    receipt["rollback_error"] = policy.filter_output(str(rollback)) or "interrupted"
+                    code = 5
         else:
             receipt["status"] = "verified"
             code = 0
         receipt["finished"] = time.time()
-        _receipt_write(path, receipt)
+        receipt_error = None
+        try:
+            _receipt_write(path, receipt)
+        except OSError as exc:
+            receipt_error = policy.filter_output(str(exc))
+        try:
+            policy.audit("change_executed", tool="write", status=receipt["status"])
+        except (OSError, ValueError, RuntimeError):
+            pass
         print(receipt["status"], file=sys.stderr)
         if receipt.get("error"):
-            print(sanitize_display_text(_redact(receipt["error"])), file=sys.stderr)
+            print(sanitize_display_text(policy.filter_output(receipt["error"])), file=sys.stderr)
         if receipt.get("rollback_error"):
-            print(sanitize_display_text(_redact(receipt["rollback_error"])), file=sys.stderr)
+            print(sanitize_display_text(policy.filter_output(receipt["rollback_error"])), file=sys.stderr)
+        if receipt_error:
+            print(sanitize_display_text(policy.filter_output(f"receipt update failed: {receipt_error}")),
+                  file=sys.stderr)
         return code
     finally:
         os.close(parent_fd)
@@ -352,29 +390,44 @@ def _file_change(mode, argv):
         raise ValueError(", ".join(STATE.CONFIG_ERRORS))
     if mode == "restore":
         receipt, original, after = _restore_input(args.receipt)
+        orig_steps = original.get("steps") or {}
+        if not isinstance(orig_steps, dict):
+            raise ValueError("invalid file change receipt")
         for key in ("validate", "reload", "check"):
             if getattr(args, key) is None:
-                setattr(args, key, original.get("steps", {}).get(key))
+                setattr(args, key, orig_steps.get(key))
         if args.timeout is None:
             args.timeout = original.get("timeout")
         operations.set_cwd(args.cwd or original["cwd"])
         if str(STATE.CWD) != original["cwd"]:
             raise PermissionError("receipt belongs to a different workspace")
         target = _workspace_file(Path(original["path"]), args.system)
+        read_decision, read_reason = permissions.check_permission("read", {"path": str(target)})
+        if read_decision == "deny":
+            raise PermissionError(read_reason)
     else:
         if args.cwd:
             operations.set_cwd(args.cwd)
         target = _workspace_file(args.file, args.system)
+        read_decision, read_reason = permissions.check_permission("read", {"path": str(target)})
+        if read_decision == "deny":
+            raise PermissionError(read_reason)
         source = args.source.expanduser()
         if not source.is_absolute():
             source = STATE.CWD / source
-        after, _ = _read_text(source.resolve(strict=True))
+        source = source.resolve(strict=True)
+        source_decision, source_reason = permissions.check_permission("read", {"path": str(source)})
+        if source_decision == "deny":
+            raise PermissionError(source_reason)
+        after, _ = _read_text(source)
     before, before_info = _snapshot(target)
     plan = {"cwd": str(STATE.CWD), "path": str(target), "before": _describe_file(before, before_info),
             "after": _describe_file(after, before_info)}
-    steps = {step: getattr(args, step) for step in ("validate", "reload", "check") if getattr(args, step)}
-    if any(not isinstance(command, str) or not command.strip() for command in steps.values()):
-        parser.error("change commands cannot be blank")
+    steps = {step: getattr(args, step) for step in ("validate", "reload", "check")
+             if getattr(args, step) is not None}
+    if any(not isinstance(command, str) or not command.strip() or "\x00" in command
+           for command in steps.values()):
+        parser.error("change commands must be non-empty without NUL bytes")
     if (args.system or args.reload) and not (args.validate and args.check):
         parser.error("system or reload changes require both --validate and --check")
     if steps:
@@ -398,31 +451,40 @@ def _file_change(mode, argv):
         if outcome == "deny" or (outcome == "ask" and decision == "allow"):
             decision, reason = outcome, detail
     digest = _plan_digest(plan)
-    difference, truncated = _diff(before, after)
-    preview = {"type": "file_change_plan", **plan, "sha256": digest, "diff": difference,
-               "diff_truncated": truncated, "policy": {"decision": decision, "reason": reason},
+    if decision == "deny":
+        difference, truncated = "", False
+    else:
+        difference, truncated = _diff(before, after)
+        difference = policy.filter_output(difference)
+    preview_plan = ({**plan, "steps": {k: policy.filter_output(v) for k, v in steps.items()}}
+                    if steps else plan)
+    preview = {"type": "file_change_plan", **preview_plan, "sha256": digest, "diff": difference,
+               "diff_truncated": truncated,
+               "policy": {"decision": decision, "reason": policy.filter_output(reason)},
                "changed": before != after}
     if args.json:
         _emit(preview)
         return 0
-    print(sanitize_display_text(_redact(f"File change {target}")), file=sys.stderr)
+    print(sanitize_display_text(policy.filter_output(f"File change {target}")), file=sys.stderr)
     for key, value in (("Before", plan["before"]), ("After", plan["after"])):
         print(f"{key:6} {value['bytes']} bytes  SHA-256 {value['sha256']}", file=sys.stderr)
     if difference:
-        print(sanitize_display_text(_redact(difference)), end="", file=sys.stderr)
+        print(sanitize_display_text(policy.filter_output(difference)), end="", file=sys.stderr)
     if truncated:
         print("Diff exceeds the preview limit.", file=sys.stderr)
     if steps:
         print("Approved commands may run on apply and rollback.", file=sys.stderr)
-        print(json.dumps(steps, indent=2), file=sys.stderr)
+        print(sanitize_display_text(policy.filter_output(json.dumps(steps, indent=2))), file=sys.stderr)
     if decision != "allow":
-        print(f"{decision}  {sanitize_display_text(_redact(reason))}", file=sys.stderr)
-    if not args.execute or (before == after and not (mode == "restore" and steps)):
+        print(f"{decision}  {sanitize_display_text(policy.filter_output(reason))}", file=sys.stderr)
+    if not args.execute:
         return 0
     if failure := permissions.configuration_error():
         raise PermissionError(failure)
     if decision == "deny":
         raise PermissionError(reason)
+    if before == after and not (mode == "restore" and steps):
+        return 0
     _approval(action, digest)
     return _apply_file(target, plan, before, after, before_info)
 

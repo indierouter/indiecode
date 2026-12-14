@@ -23,7 +23,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import indiecode as h
 from fake_openai import FakeOpenAI
-from indiecode.server import Run, RunRegistry, _HTTPServer, serve
+from indiecode.sandbox import SandboxError
+from indiecode.server import Run, RunRegistry, _HTTPServer, _run_worker, _sessions, cli_main, serve
 from indiecode.sdk import Client
 
 
@@ -296,6 +297,7 @@ def test_wrapper_cli_and_clean_sigterm():
     r_srv = subprocess.run([sys.executable, str(ROOT / "server.py"), "--help"],
                            capture_output=True, text=True, timeout=10)
     assert r_srv.returncode == 0 and "--api-key-file" in r_srv.stdout, (r_srv.returncode, r_srv.stdout, r_srv.stderr)
+    assert "--no-extensions" in r_srv.stdout and "--no-checkpoint" in r_srv.stdout, r_srv.stdout
 
     # Pick an ephemeral port and verify server.py starts and exits cleanly on SIGTERM (no deadlock)
     with socket.socket() as s:
@@ -554,6 +556,119 @@ def test_sandbox_assertion_cannot_change_worker_policy():
         assert client.runs() == []
     finally:
         _stop_api_server(server)
+
+
+def test_sessions_fail_closed_on_invalid_or_missing_headers():
+    old_sess = h.SESSION_DIR
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            outside = Path(tmp) / "outside"
+            sessions = Path(tmp) / "sessions"
+            for d in (root, outside, sessions):
+                d.mkdir()
+            h.STATE.SESSION_DIR = sessions
+            (sessions / "valid.jsonl").write_text(json.dumps({"type": "header", "cwd": str(root)}) + "\n")
+            (sessions / "missing_cwd.jsonl").write_text(json.dumps({"type": "header"}) + "\n")
+            (sessions / "empty_cwd.jsonl").write_text(json.dumps({"type": "header", "cwd": "  "}) + "\n")
+            (sessions / "int_cwd.jsonl").write_text(json.dumps({"type": "header", "cwd": 123}) + "\n")
+            (sessions / "rel_cwd.jsonl").write_text(json.dumps({"type": "header", "cwd": "."}) + "\n")
+            (sessions / "wrong_type.jsonl").write_text(json.dumps({"type": "message", "cwd": str(root)}) + "\n")
+            (sessions / "list_line.jsonl").write_text(json.dumps(["header"]) + "\n")
+            (sessions / "corrupt.jsonl").write_text("not-json\n")
+            (sessions / "empty.jsonl").write_text("")
+            (sessions / "outside.jsonl").write_text(json.dumps({"type": "header", "cwd": str(outside)}) + "\n")
+            found = [p.name for _, p in _sessions(root)]
+            assert found == ["valid.jsonl"], found
+    finally:
+        h.STATE.SESSION_DIR = old_sess
+
+
+def test_run_worker_session_id_and_usage_hardening():
+    import io
+
+    class FakeProc:
+        def __init__(self, events, rc=0):
+            self.pid = 99999999
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("".join(json.dumps(e) + "\n" for e in events))
+            self.stderr = io.StringIO("")
+            self._rc = rc
+        def poll(self):
+            return self._rc
+        def wait(self):
+            return self._rc
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = str(Path(tmp).resolve())
+        # 1. Resumed run never mutates session_id and fails on mismatched worker session_id.
+        resumed = Run("run_resumed", "hi", cwd, session_id="orig_session")
+        proc = FakeProc([
+            {"type": "session", "session_id": "hijacked_session"},
+            {"type": "done", "result": "ok"},
+        ])
+        with mock.patch("indiecode.server.subprocess.Popen", return_value=proc):
+            _run_worker(resumed)
+        assert resumed.session_id == "orig_session", resumed.session_id
+        assert resumed.status == "failed", resumed.status
+
+        # 2. Invalid session_id is ignored; malformed/non-finite cost_usd never crashes worker.
+        fresh = Run("run_usage", "hi", cwd)
+        proc2 = FakeProc([
+            {"type": "session", "session_id": "../escape"},
+            {"type": "session", "session_id": "valid_stem_1"},
+            {"type": "usage", "total_tokens": "bad", "cost_usd": "not-a-number"},
+            {"type": "usage", "total_tokens": -5, "cost_usd": "nan"},
+            {"type": "usage", "cost_usd": "inf"},
+            {"type": "usage", "cost_usd": True},
+            {"type": "usage", "cost_usd": {"nested": 1}},
+            {"type": "usage", "total_tokens": 42, "cost_usd": 0.25},
+            {"type": "done", "result": "ok"},
+        ])
+        with mock.patch("indiecode.server.subprocess.Popen", return_value=proc2):
+            _run_worker(fresh)
+        assert fresh.status == "done", (fresh.status, fresh.error)
+        assert fresh.session_id == "valid_stem_1", fresh.session_id
+        assert fresh.tokens_used == 42 and fresh.cost_usd == 0.25, (fresh.tokens_used, fresh.cost_usd)
+
+        # 3. Fresh sandbox run resets session_id=None when container.save_session raises.
+        class FakeContainer:
+            removal_error = None
+            def start(self):
+                return FakeProc([
+                    {"type": "session", "session_id": "victim_existing"},
+                    {"type": "done", "result": "ok"},
+                ])
+            def save_session(self, sid):
+                assert sid == "victim_existing"
+                raise SandboxError("could not persist the Docker worker session: File exists")
+            def remove(self): pass
+            def close(self): pass
+
+        class FakeSandbox:
+            def worker(self, *_args):
+                return FakeContainer()
+
+        sandbox_run = Run("run_sbx", "hi", cwd, sandbox=FakeSandbox())
+        with mock.patch("indiecode.server._sandbox_payload", return_value="{}\n"):
+            _run_worker(sandbox_run)
+        assert sandbox_run.status == "failed" and sandbox_run.reason == "sandbox_error", sandbox_run.to_dict()
+        assert sandbox_run.session_id is None, sandbox_run.session_id
+
+
+def test_server_cli_flags_disable_extensions_and_checkpoints():
+    old_ext, old_ckpt = h.STATE.NO_EXTENSIONS, h.STATE.CHECKPOINTS_ENABLED
+    try:
+        h.STATE.NO_EXTENSIONS = False
+        h.STATE.CHECKPOINTS_ENABLED = True
+        with mock.patch("indiecode.server.serve") as mocked_serve:
+            cli_main(["--sandbox", "process", "--no-extensions", "--no-checkpoint"])
+        assert h.STATE.NO_EXTENSIONS is True
+        assert h.STATE.CHECKPOINTS_ENABLED is False
+        assert mocked_serve.call_count == 1
+    finally:
+        h.STATE.NO_EXTENSIONS = old_ext
+        h.STATE.CHECKPOINTS_ENABLED = old_ckpt
 
 
 if __name__ == "__main__":
